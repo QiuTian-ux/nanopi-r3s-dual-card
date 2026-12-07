@@ -138,6 +138,39 @@ grep -rn '<[A-Z_]*>' . || echo "全部替换完成"
 
 ---
 
+## apply-wifi-fix.sh（**装完必须先跑这个**）
+
+```sh
+sh apply-wifi-fix.sh          # 应用修复
+sh apply-wifi-fix.sh verify   # 验证
+```
+
+它做四件事，都是幂等的（可重复执行）：
+
+1. **把 `/etc/hotplug.d/ieee80211/10-wifi-detect` 移出目录** —— 那个脚本内容是
+   `[ "$ACTION" = "add" ] && { /sbin/wifi config; ubus call network.wireless retry; }`，
+   每次 USB 网卡枚举都会让 `/sbin/wifi config` **重新生成** `/etc/config/wireless` 的 radioX，
+   netifd 配失败后 60 秒 `Tearing down phyX` 把手工建的 `wlan_ap` 拆掉。
+   **注意 hotplug-call 会 source 目录内所有文件，改名成 `.off` 无效，必须移出目录。**
+2. **清空 `/etc/config/wireless`** —— 任何 `wifi-device` 段都会让 netifd 去接管 phy。
+3. **`ubus call network.wireless down`** —— 让 netifd 立即放弃已缓存的 radio 配置。
+4. **`rc.local` 的 usbcore quirk 改成 `jf`** —— `j`=NO_LPM，`f`=DELAY_INIT。
+   （写成 `k` 是错的：`k`=LINEAR_UFRAME_INTR，不禁用 LPM。）
+
+**不跑这个脚本的后果**：`logread | grep "Tearing down"` 会看到每 60 秒一次，
+热点反复消失。而停 `wpad` **挡不住** —— `wifi-scripts` 属于 netifd，不是 wpad。
+
+验证全绿应该是：
+
+```
+10-wifi-detect 存在？      否 ✓
+/etc/config/wireless 含 radio？  否 ✓
+netifd wireless status:   {}
+Tearing down 计数:        0
+```
+
+---
+
 ## init.d/dual-card
 
 procd 开机脚本，S99 启动：
