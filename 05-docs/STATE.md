@@ -333,3 +333,32 @@ vht_oper_centr_freq_seg0_idx=155
    「硬件没发」与「发了但客户端扫不到（扫描问题）」的判据。**不要再读 0x0a3c。**
 5. `tx_packets` 30 秒 >1000 = 广播正常；= 个位数 = 只发了零星的，检查带宽配置
 6. **带宽降到 20MHz** 再试
+
+---
+
+## VHT80 调查结论（2026-12-07 晚，研究记录见 05-docs/research/）
+
+**已从 20MHz 升级到 HT40，用户实测 110Mbps。**
+
+| 带宽 | 状态 | 实测 |
+|---|---|---|
+| VHT80 | **beacon 不发** | tx_packets 20s = 0，客户端扫不到 |
+| 20MHz no-HT | 可用 | tx_packets 30s ≈ 7115，理论 40-70Mbps |
+| **HT40 (40MHz)** | **可用** | **tx_packets 30s ≈ 5103，用户实测 110Mbps** |
+
+**VHT80 根因（寄存器对比得出）**：
+- `MT_BEACON_TIME_CFG (0x1114)` 两者**完全相同** `0x001f0640`（定时器全开）→ 不是配置问题
+- `MT_TX_STA_0 (0x170c)` BEACONS：HT40 = 3281 vs **VHT80 = 7**
+- `0x0438`（TX 队列）：HT40 = 0 vs **VHT80 = 0x004f0000（79 个积压）**
+- **→ 80MHz 下 TX 通路 wedge，与已知 A-MSDU 3072 字节 bug 同类**
+
+**GitHub 上没有对口研究**：`repo:openwrt/mt76` 含 "beacon VHT" 的 53 个 issue 全是 MT7615/MT7915，MT7612U 做 80MHz AP 是小众场景。
+
+**下一步（若继续攻）**：dump `mt76x02_write_beacon` 写进 `0xc000` 的 TXWI 前 20 字节，
+对比 HT40/VHT80 的 bandwidth 字段。若 VHT80 时 TXWI 被标成 80MHz PPDU 而硬件 beacon 引擎只支持 20/40，
+强制 beacon TXWI 用 20MHz 即可 —— 这是最可能的根因。
+
+**但收益边际**：瓶颈在校园网出口 70Mbps，110Mbps 的 AP 已经 1.57 倍富余。
+VHT80 只对局域网内传文件有意义，不影响上网速度。
+
+**回滚点**：板上 `sh /root/snapshot.sh restore ht40-110mbps`
