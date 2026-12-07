@@ -1,0 +1,376 @@
+#!/bin/sh
+# dual-card.sh — NanoPi R3S 双卡方案（一卡 STA 连校园网 + 一卡 AP 开热点）
+#
+# 硬件映射（按 USB 口固定，实测最优）：
+#   3-1.3 硬件 MAC 24:69:8e:14:a9:a7  -> STA（原生 MAC，正好是校园网已注册的那个）
+#   3-1.1 硬件 MAC 90:de:80:4e:33:f8  -> AP
+#
+# 核心结论（2026-12-07 实测）：
+#   3-1.3 的 -71 崩溃由 **off-channel scan** 触发（openwrt/mt76#1144 的路径）。
+#   只要 STA 侧完全不执行 `iw scan`、只用 `iw connect <SSID> <freq> <BSSID>` 直连，
+#   3-1.3 可以长期稳定（实测 100 秒 mcu/reset 计数零增长）。
+#   → 所以连接必须用「记住的 BSSID 直连」，scan 一律禁用（包括 watch 的重连路径）。
+#
+# 关键前提（缺一不可，都是踩过的坑）：
+#   1. wpad 必须停：它的 wifi-scripts 会周期性 "Tearing down phyX"，把手工接口拆掉
+#   2. /etc/config/wireless 里不能有 radio 定义
+#   3. iw reg set CN：默认 country 00 时 5G 频段不可用
+#   4. tproxy 三件套 + 关 flow offload
+#   5. **失败重试要克制**：反复 iw add/del 会耗尽内核 file 句柄（Too many open files in system），
+#      一旦出现就只能重启。所以看护必须低频、有上限。
+
+set -u
+
+STA_MAC=24:69:8e:14:a9:a7
+AP_MAC=90:de:80:4e:33:f8
+STA_IF=wwan0
+AP_IF=wlan_ap
+STA_SSID=SXIT_Teacher
+STA_FREQ=5220
+STA_BSSID=aa:b4:bb:8b:b3:dc
+HOTSPOT_SSID='我言秋日胜春朝'
+HOTSPOT_PASS='<WIFI_PASSWORD>'
+AP_CHANNEL=149
+AP_HWMODE=a
+SB_PORT=1082
+LOG=/var/log/dual-card.log
+HAP_CONF=/etc/hostapd-dual.conf
+
+log() { echo "$(date '+%m-%d %H:%M:%S') $*" >> "$LOG"; }
+
+phy_by_substr() {
+    for p in /sys/class/ieee80211/*; do
+        [ -e "$p" ] || continue
+        d=$(readlink -f "$p/device" 2>/dev/null)
+        case "$d" in
+            *"$1"*) echo "${p##*/}"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+stop_wifi_scripts() {
+    /etc/init.d/wpad stop 2>/dev/null
+    /etc/init.d/wpad disable 2>/dev/null
+    killall -9 wpad 2>/dev/null
+    ubus call network.wireless down 2>/dev/null
+    log "wpad stopped/disabled"
+}
+
+# 软件级 USB 断电复位：unbind/bind xhci 控制器。
+# 这是唯一能让「已经崩过、进入持续不可用态」的 3-1.3 复位的手段
+# （authorized 0/1、unbind/bind 单设备、USBDEVFS_RESET 全都无效；
+#   hub 有外接供电，断板子电也无效）。
+xhci_recover() {
+    XHCI=$(ls /sys/bus/platform/drivers/xhci-hcd/ 2>/dev/null | grep -E '^xhci-hcd\.[0-9]+\.auto$' | tr '\n' ' ')
+    log "xhci_recover: $(echo $XHCI | wc -w) 个控制器"
+    for x in $XHCI; do
+        echo "$x" > /sys/bus/platform/drivers/xhci-hcd/unbind 2>/dev/null
+    done
+    sleep 8
+    for x in $XHCI; do
+        echo "$x" > /sys/bus/platform/drivers/xhci-hcd/bind 2>/dev/null
+    done
+    sleep 12
+    log "xhci_recover: done, phys=$(ls /sys/class/ieee80211/ 2>/dev/null | wc -l)"
+}
+
+# 探测某张卡能否真正建接口；不行就先做一次 xhci 复位
+ensure_card_usable() {
+    P=$(phy_by_substr "$1")
+    [ -z "${P:-}" ] && { xhci_recover; P=$(phy_by_substr "$1"); }
+    [ -z "${P:-}" ] && return 1
+    iw phy "$P" interface add __probe type managed 2>/dev/null
+    if [ -e /sys/class/net/__probe ]; then
+        iw dev __probe del 2>/dev/null
+        return 0
+    fi
+    log "card($1) probe failed -> xhci_recover"
+    xhci_recover
+    return 0
+}
+
+setup_sta() {
+    # 3-1.3（原生 MAC 24:69，校园网已注册）优先；它一旦崩过、且 xhci 软复位也压不住时，
+    # 降级用 3-1.1 做 STA 保证至少能上网（此时 AP 就没有了）。
+    # 前提：绝不 scan，只用 iw connect <SSID> <freq> <BSSID> 直连。
+    _setup_sta_on() {
+        LOCAL_PHY="$1"
+        ALLOW_SCAN="${2:-0}"
+        [ -z "${LOCAL_PHY:-}" ] && return 1
+        if ! iw dev "$STA_IF" info >/dev/null 2>&1; then
+            iw phy "$LOCAL_PHY" interface add "$STA_IF" type managed 2>/dev/null
+            sleep 1
+        fi
+        iw dev "$STA_IF" info >/dev/null 2>&1 || { log "sta: create failed on $LOCAL_PHY"; return 1; }
+        ip link set "$STA_IF" down 2>/dev/null
+        CUR=$(cat /sys/class/net/$STA_IF/address 2>/dev/null | tr 'A-Z' 'a-z')
+        [ "$CUR" != "$STA_MAC" ] && ip link set "$STA_IF" address "$STA_MAC" 2>/dev/null
+        ip link set "$STA_IF" up 2>/dev/null
+        sleep 2
+        # 3-1.3 上 scan 会触发 mcu -71，绝不允许；3-1.1 稳定，scan 一次能帮助射频校准
+        # （实测：3-1.1 上先 scan 再 connect 成功率明显更高）
+        if [ "$ALLOW_SCAN" = "1" ]; then
+            iw dev "$STA_IF" scan >/dev/null 2>&1
+            sleep 2
+        fi
+        if ! iw dev "$STA_IF" link 2>/dev/null | grep -q 'Connected to'; then
+            iw dev "$STA_IF" connect "$STA_SSID" "$STA_FREQ" "$STA_BSSID" 2>/dev/null
+            sleep 10
+        fi
+        if ! iw dev "$STA_IF" link 2>/dev/null | grep -q 'Connected to'; then
+            iw dev "$STA_IF" connect "$STA_SSID" "$STA_FREQ" "$STA_BSSID" 2>/dev/null
+            sleep 10
+        fi
+        if iw dev "$STA_IF" link 2>/dev/null | grep -q 'Connected to'; then
+            ip -4 addr flush dev "$STA_IF" 2>/dev/null
+            udhcpc -i "$STA_IF" -t 10 -T 3 -q -n >/dev/null 2>&1
+            log "sta: connected phy=$LOCAL_PHY mac=$STA_MAC ip=$(ip -4 addr show $STA_IF 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p')"
+            return 0
+        fi
+        log "sta: connect failed on $LOCAL_PHY"
+        return 1
+    }
+
+    P13=$(phy_by_substr '3-1.3')
+    P11=$(phy_by_substr '3-1.1')
+    if [ -n "${P13:-}" ] && _setup_sta_on "$P13" 0; then return 0; fi
+    if [ -n "${P11:-}" ]; then
+        # 注意：3-1.1 如果正在做 AP，必须先拆掉 AP，
+        # 否则同一 phy 上 AP(ch6) 与 STA(ch44) 信道冲突，connect 必失败。
+        log "sta: falling back to 3-1.1 (AP will be torn down, scan allowed)"
+        killall hostapd 2>/dev/null
+        iw dev "$AP_IF" del 2>/dev/null
+        iw dev "$STA_IF" del 2>/dev/null
+        sleep 3
+        _setup_sta_on "$P11" 1 && return 0
+    fi
+    log "sta: all attempts failed"
+    return 1
+}
+
+setup_ap() {
+    # 3-1.1 做 AP（这张卡一直稳定）；3-1.3 做 AP 会在 START_AP 后 0.4 秒崩 MCU。
+    PHY=$(phy_by_substr '3-1.1')
+    [ -z "${PHY:-}" ] && PHY=$(phy_by_substr '3-1.3')
+    [ -z "${PHY:-}" ] && { log "ap: no phy found"; return 1; }
+
+    # 如果 STA 已经占了同一个 phy（降级模式：3-1.3 不可用），就不能再建 AP，
+    # 否则同一 phy 上 AP/STA 信道冲突，既起不来又会拖累 STA。
+    STA_WIPHY=$(iw dev "$STA_IF" info 2>/dev/null | sed -n 's/.*wiphy \([0-9][0-9]*\).*/\1/p')
+    AP_WIPHY=${PHY#phy}
+    if [ -n "${STA_WIPHY:-}" ] && [ "$STA_WIPHY" = "$AP_WIPHY" ]; then
+        log "ap: skipped (phy $PHY 已被 STA 占用，需 3-1.3 恢复才能真正双卡)"
+        return 1
+    fi
+
+    killall hostapd 2>/dev/null
+    sleep 1
+    if ! iw dev "$AP_IF" info >/dev/null 2>&1; then
+        iw phy "$PHY" interface add "$AP_IF" type managed 2>/dev/null
+        sleep 1
+    fi
+    iw dev "$AP_IF" info >/dev/null 2>&1 || { log "ap: create failed"; return 1; }
+
+    ip link set "$AP_IF" down 2>/dev/null
+    CUR=$(cat /sys/class/net/$AP_IF/address 2>/dev/null | tr 'A-Z' 'a-z')
+    [ "$CUR" != "$AP_MAC" ] && ip link set "$AP_IF" address "$AP_MAC" 2>/dev/null
+
+    cat > "$HAP_CONF" <<EOF
+driver=nl80211
+hw_mode=$AP_HWMODE
+channel=$AP_CHANNEL
+interface=$AP_IF
+bridge=br-lan
+ssid=$HOTSPOT_SSID
+wpa=2
+wpa_passphrase=$HOTSPOT_PASS
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+ieee80211ac=1
+ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]
+vht_oper_chwidth=1
+vht_oper_centr_freq_seg0_idx=155
+EOF
+
+    hostapd -B -P /var/run/hostapd-dual.pid "$HAP_CONF" >/dev/null 2>&1
+    sleep 4
+    if [ "$(cat /sys/class/net/$AP_IF/operstate 2>/dev/null)" = "up" ]; then
+        log "ap: up phy=$PHY ch=$AP_CHANNEL mac=$AP_MAC ssid=$HOTSPOT_SSID"
+        return 0
+    fi
+    log "ap: failed phy=$PHY"
+    return 1
+}
+
+setup_tproxy() {
+    ip rule del fwmark 1 lookup 100 2>/dev/null
+    ip rule add fwmark 1 lookup 100 2>/dev/null
+    ip route add local 0.0.0.0/0 dev lo table 100 2>/dev/null
+
+    nft delete table inet singbox 2>/dev/null
+    nft add table inet singbox 2>/dev/null
+    nft 'add chain inet singbox prerouting { type filter hook prerouting priority mangle; policy accept; }' 2>/dev/null
+    nft add rule inet singbox prerouting ip daddr { 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4, 255.255.255.255/32 } return 2>/dev/null
+    nft add rule inet singbox prerouting iifname "br-lan" meta l4proto { tcp, udp } meta mark set 1 tproxy ip to :$SB_PORT accept 2>/dev/null
+
+    uci set firewall.@defaults[0].flow_offloading='0' 2>/dev/null
+    uci set firewall.@defaults[0].flow_offloading_hw='0' 2>/dev/null
+    uci commit firewall 2>/dev/null
+    fw4 reload >/dev/null 2>&1
+    log "tproxy: rule/route/nft installed, flow offload off"
+}
+
+setup_singbox() {
+    SB=$(find /tmp /usr/bin /etc/sing-box -maxdepth 3 -name sing-box -type f 2>/dev/null | head -1)
+    if [ -z "$SB" ]; then
+        mkdir -p /tmp/sb
+        tar -xzf /etc/sing-box/bin/sing-box.tar.gz -C /tmp/sb 2>/dev/null
+        SB=$(find /tmp/sb -name sing-box -type f 2>/dev/null | head -1)
+        [ -n "$SB" ] && chmod +x "$SB"
+    fi
+    [ -z "$SB" ] && { log "singbox: binary missing"; return 1; }
+
+    if pgrep -f 'sing-box run' >/dev/null 2>&1; then
+        log "singbox: already running pid=$(pgrep -f 'sing-box run' | head -1)"
+        return 0
+    fi
+    killall -9 sing-box 2>/dev/null
+    sleep 2
+    mkdir -p /tmp/log
+    setsid "$SB" run -c /etc/sing-box/config.json >/tmp/log/sing-box.log 2>&1 </dev/null &
+    sleep 8
+    if pgrep -f 'sing-box run' >/dev/null 2>&1; then
+        log "singbox: started pid=$(pgrep -f 'sing-box run' | head -1) binary=$SB"
+        return 0
+    fi
+    log "singbox: start failed"
+    return 1
+}
+
+watch_loop() {
+    # 看护：AP 接口被 3-1.3 的周期性 reset 带走时重建。
+    # 纪律（踩过的坑）：幂等 + 指数退避 + 上限 + 只重建缺失的那一个，绝不"为了干净"先删。
+    FAIL_AP=0
+    FAIL_STA=0
+    COOL=20
+    log "watch: start (interval=${COOL}s)"
+    while :; do
+        sleep "$COOL"
+
+        # STA：接口不存在或没连上时，走一次完整 up（含 xhci 复位），
+        # 因为 3-1.3 崩过之后单独重建接口是没用的，必须整套复位+重装配。
+        if ! iw dev "$STA_IF" info >/dev/null 2>&1; then
+            if [ "$FAIL_STA" -lt 2 ]; then
+                log "watch: sta missing (fail#$FAIL_STA) -> full up (含 xhci 复位)"
+                FAIL_STA=$((FAIL_STA + 1))
+                COOL=120
+                xhci_recover
+                iw reg set CN 2>/dev/null
+                sleep 2
+                setup_ap
+                setup_sta
+            else
+                log "watch: sta missing (fail#$FAIL_STA), backing off to 300s"
+                FAIL_STA=$((FAIL_STA + 1))
+                COOL=300
+            fi
+        elif ! iw dev "$STA_IF" link 2>/dev/null | grep -q 'Connected to'; then
+            log "watch: sta not connected -> reconnect (no scan)"
+            setup_sta || true
+        else
+            FAIL_STA=0
+        fi
+
+        # AP：接口不存在或 hostapd 没了才重建
+        AP_OK=0
+        if [ -e "/sys/class/net/$AP_IF" ] && [ "$(cat /sys/class/net/$AP_IF/operstate 2>/dev/null)" = "up" ]; then
+            AP_OK=1
+        fi
+        if [ "$AP_OK" = "0" ]; then
+            if [ "$FAIL_AP" -lt 3 ]; then
+                log "watch: ap down (fail#$FAIL_AP) -> rebuild"
+                if setup_ap; then
+                    FAIL_AP=0
+                    COOL=20
+                else
+                    FAIL_AP=$((FAIL_AP + 1))
+                    COOL=60
+                fi
+            elif [ "$FAIL_AP" -lt 6 ]; then
+                FAIL_AP=$((FAIL_AP + 1))
+                COOL=180
+                log "watch: ap still down (fail#$FAIL_AP), backing off to ${COOL}s"
+            else
+                log "watch: ap gave up after $FAIL_AP failures (避免耗尽内核 file 句柄), stopping watchdog"
+                break
+            fi
+        else
+            FAIL_AP=0
+            COOL=20
+        fi
+    done
+}
+
+status() {
+    echo "--- phy ---"
+    for p in /sys/class/ieee80211/*; do
+        [ -e "$p" ] || continue
+        echo "${p##*/} -> $(readlink -f $p/device 2>/dev/null | sed 's|.*/usb[0-9]/||') mac=$(cat $p/macaddress 2>/dev/null)"
+    done
+    echo "--- interfaces ---"
+    for i in "$STA_IF" "$AP_IF"; do
+        [ -e "/sys/class/net/$i" ] && echo "$i state=$(cat /sys/class/net/$i/operstate 2>/dev/null) mac=$(cat /sys/class/net/$i/address 2>/dev/null)" || echo "$i MISSING"
+    done
+    echo "--- sta ip / route ---"
+    ip -4 addr show "$STA_IF" 2>/dev/null | grep inet
+    ip route 2>/dev/null | grep '^default'
+    echo "--- tproxy ---"
+    ip rule 2>/dev/null | grep -c 'fwmark 0x1 lookup 100'
+    nft list table inet singbox 2>/dev/null | grep -c 'tproxy ip to'
+    echo "--- sing-box ---"
+    pgrep -f 'sing-box run' | head -1
+    echo "--- errors ---"
+    echo "mcu=$(dmesg 2>/dev/null | grep -c mcu_wait_resp) txurb=$(dmesg 2>/dev/null | grep -c 'tx urb failed') reset=$(dmesg 2>/dev/null | grep -c 'reset SuperSpeed')"
+}
+
+case "${1:-up}" in
+    up)
+        stop_wifi_scripts
+        # 开机时 3-1.3 常处于"崩过"的坏态（hub 外接供电，重启不断卡电），
+        # 先做一次 xhci unbind/bind（软件 USB 断电），这是唯一有效的复位手段。
+        # 代价：所有 USB 设备重新枚举约 20 秒，AP 也必须在这之后重建。
+        xhci_recover
+        iw reg set CN 2>/dev/null
+        sleep 3
+        setup_ap
+        setup_sta
+        setup_tproxy
+        setup_singbox
+        pgrep -f 'dual-card.sh watch_loop' >/dev/null 2>&1 || setsid /etc/dual-card.sh watch_loop >/dev/null 2>&1 </dev/null &
+        status
+        ;;
+    recover) xhci_recover ;;
+    probe)   ensure_card_usable "${2:-3-1.3}" && echo probe-ok || echo probe-fail ;;
+    sta)    setup_sta ;;
+    ap)     setup_ap ;;
+    tproxy) setup_tproxy ;;
+    sbin)   setup_singbox ;;
+    watch)  pgrep -f 'dual-card.sh watch' >/dev/null 2>&1 && { echo "watch already running pid=$(pgrep -f 'dual-card.sh watch' | head -1)"; exit 0; }
+            echo "starting watch loop"
+            setsid /etc/dual-card.sh watch_loop >/dev/null 2>&1 </dev/null &
+            sleep 1
+            echo "watch pid=$(pgrep -f 'dual-card.sh watch_loop' | head -1)" ;;
+    watch_loop) watch_loop ;;
+    status) status ;;
+    down)
+        pkill -f 'dual-card.sh watch_loop' 2>/dev/null
+        killall hostapd 2>/dev/null
+        killall -9 sing-box 2>/dev/null
+        nft delete table inet singbox 2>/dev/null
+        ip rule del fwmark 1 lookup 100 2>/dev/null
+        for i in "$STA_IF" "$AP_IF"; do iw dev "$i" del 2>/dev/null; done
+        log "down"
+        ;;
+    *) echo "usage: $0 up|sta|ap|tproxy|sbin|watch|recover|probe|status|down"; exit 2 ;;
+esac

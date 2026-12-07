@@ -1,0 +1,84 @@
+{
+  "log": { "level": "warn", "timestamp": true },
+
+  "dns": {
+    "servers": [
+      { "tag": "remote", "type": "udp", "server": "8.8.8.8", "detour": "proxy" },
+      { "tag": "local",  "type": "udp", "server": "223.5.5.5" }
+    ],
+    "rules": [
+      { "domain_suffix": [
+          "google.cn", "gstatic.cn"
+        ], "server": "local" },
+      { "domain_suffix": [
+          "google.com", "google.com.hk", "google.com.tw", "google.com.sg",
+          "google.co.jp", "google.co.kr", "google.co.uk", "google.de",
+          "google.fr", "google.ca", "google.com.au", "google.co.in",
+          "googleapis.com", "gstatic.com", "googleusercontent.com",
+          "googlevideo.com", "googlesource.com", "google.dev",
+          "gvt1.com", "gvt2.com", "gvt3.com", "ggpht.com",
+          "googlesyndication.com", "googleadservices.com",
+          "google-analytics.com", "googletagmanager.com",
+          "googleoptimize.com", "doubleclick.net", "2mdn.net",
+          "youtube.com", "youtu.be", "ytimg.com",
+          "recaptcha.net", "withgoogle.com", "1e100.net",
+          "android.com", "chrome.com", "chromium.org", "g.co"
+        ], "server": "remote" },
+      { "rule_set": "geosite-cn", "server": "local" },
+      { "domain_suffix": [".cn"], "server": "local" }
+    ],
+    "final": "local",
+    "strategy": "ipv4_only"
+  },
+
+  "inbounds": [
+    { "type": "direct", "tag": "dns-in", "listen": "127.0.0.1", "listen_port": 5353 },
+    { "type": "tproxy", "tag": "tproxy-in", "listen": "::", "listen_port": 1082, "network": ["tcp", "udp"] }
+  ],
+
+  "outbounds": [
+    { "type": "vless", "tag": "proxy", "server": "<SERVER_IP>", "server_port": 443,
+      "uuid": "<VLESS_UUID>", "flow": "xtls-rprx-vision",
+      "tls": { "enabled": true, "server_name": "www.microsoft.com",
+        "utls": { "enabled": true, "fingerprint": "chrome" },
+        "reality": { "enabled": true, "public_key": "<REALITY_PUBLIC_KEY>", "short_id": "<REALITY_SHORT_ID>" } } },
+    { "type": "direct", "tag": "direct" },
+    { "type": "hysteria2", "tag": "hy2", "server": "<SERVER_IP>", "server_port": 8443,
+      "password": "<HY2_PASSWORD>",
+      "tls": { "enabled": true, "server_name": "www.microsoft.com", "insecure": true, "alpn": ["h3"] } }
+  ],
+
+  "route": {
+    "rules": [
+      { "action": "sniff" },
+      { "protocol": "dns", "action": "hijack-dns" },
+
+      { "domain_suffix": ["google.cn", "gstatic.cn"], "outbound": "direct" },
+
+      { "domain_suffix": [
+          "google.com", "google.com.hk", "google.com.tw", "google.com.sg",
+          "google.co.jp", "google.co.kr", "google.co.uk", "google.de",
+          "google.fr", "google.ca", "google.com.au", "google.co.in",
+          "googleapis.com", "gstatic.com", "googleusercontent.com",
+          "googlevideo.com", "googlesource.com", "google.dev",
+          "gvt1.com", "gvt2.com", "gvt3.com", "ggpht.com",
+          "googlesyndication.com", "googleadservices.com",
+          "google-analytics.com", "googletagmanager.com",
+          "googleoptimize.com", "doubleclick.net", "2mdn.net",
+          "youtube.com", "youtu.be", "ytimg.com",
+          "recaptcha.net", "withgoogle.com", "1e100.net",
+          "android.com", "chrome.com", "chromium.org", "g.co"
+        ], "outbound": "proxy" },
+
+      { "ip_is_private": true, "outbound": "direct" },
+      { "rule_set": "geosite-cn", "outbound": "direct" },
+      { "rule_set": "geoip-cn",   "outbound": "direct" }
+    ],
+    "rule_set": [
+      { "tag": "geosite-cn", "type": "local", "format": "binary", "path": "/etc/sing-box/geosite-cn.srs" },
+      { "tag": "geoip-cn",   "type": "local", "format": "binary", "path": "/etc/sing-box/geoip-cn.srs" }
+    ],
+    "final": "proxy",
+    "auto_detect_interface": true
+  }
+}

@@ -1,0 +1,43 @@
+diff --git a/mt76x02_usb_mcu.c b/mt76x02_usb_mcu.c
+index 968c73e0..6325b25b 100644
+--- a/mt76x02_usb_mcu.c
++++ b/mt76x02_usb_mcu.c
+@@ -42,8 +42,11 @@ static int mt76x02u_mcu_wait_resp(struct mt76_dev *dev, u8 seq)
+ 	u32 rxfce;
+ 
+ 	for (i = 0; i < 5; i++) {
++		len = 0;
+ 		ret = mt76u_bulk_msg(dev, data, MCU_RESP_URB_SIZE, &len,
+ 				     300, MT_EP_IN_CMD_RESP);
++		dev_info(dev->dev, "mt76dbg: wait i=%d seq=%u ret=%d len=%d\n",
++			 i, seq, ret, len);
+ 		if (ret == -ETIMEDOUT)
+ 			continue;
+ 		if (ret)
+@@ -53,6 +56,7 @@ static int mt76x02u_mcu_wait_resp(struct mt76_dev *dev, u8 seq)
+ 			mt76x02u_multiple_mcu_reads(dev, data + 4, len - 8);
+ 
+ 		rxfce = get_unaligned_le32(data);
++		dev_info(dev->dev, "mt76dbg: rxfce=%08x want_seq=%u\n", rxfce, seq);
+ 		if (seq == FIELD_GET(MT_RX_FCE_INFO_CMD_SEQ, rxfce) &&
+ 		    FIELD_GET(MT_RX_FCE_INFO_EVT_TYPE, rxfce) == EVT_CMD_DONE)
+ 			return 0;
+@@ -92,10 +96,17 @@ __mt76x02u_mcu_send_msg(struct mt76_dev *dev, struct sk_buff *skb,
+ 	if (ret)
+ 		return ret;
+ 
++	dev_info(dev->dev,
++		 "mt76dbg: send cmd=0x%02x seq=%u len=%u wait=%d data=%*ph\n",
++		 cmd, seq, skb->len, wait_resp,
++		 (int)min_t(unsigned int, 32, skb->len), skb->data);
+ 	ret = mt76u_bulk_msg(dev, skb->data, skb->len, NULL, 500,
+ 			     MT_EP_OUT_INBAND_CMD);
+-	if (ret)
++	if (ret) {
++		dev_info(dev->dev, "mt76dbg: send FAILED cmd=0x%02x ret=%d\n",
++			 cmd, ret);
+ 		goto out;
++	}
+ 
+ 	if (wait_resp)
+ 		ret = mt76x02u_mcu_wait_resp(dev, seq);

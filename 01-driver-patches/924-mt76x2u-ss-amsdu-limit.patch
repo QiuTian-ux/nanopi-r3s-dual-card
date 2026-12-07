@@ -1,0 +1,66 @@
+Subject: [PATCH] mt76: mt76x2u: limit A-MSDU length on SuperSpeed links
+
+MT7612U 在 USB SuperSpeed 下，bulk OUT 路径会在 TX 帧长度超过 3072 字节时
+wedge（TXWI + 802.11 帧）。只有 A-MSDU 聚合能达到这个长度。
+
+mt76 给 MPDU 加了 22 字节（TXWI + header padding），而 mac80211 计算每个新
+subframe 时少算最多 11 字节，因此安全上限是：
+
+    3072 - 22 - 11 = 3039
+
+后果链：TX 超长帧 -> bulk OUT wedge -> mt76x02u_mcu_wait_resp -108/-71
+        -> 驱动发起 USB reset -> disconnect -> 重枚举 -> 循环
+
+上游：https://github.com/openwrt/mt76/issues/405
+（neheb 2026-10-23 给出的修法，尚未并入上游）
+
+注意：单独限制 A-MSDU 长度即可修复，不需要 disable_usb_sg=1，
+后者只是因为它连带关掉了 TX A-MSDU。
+
+编译验证：反汇编应出现 mov w4, #0xbdf (#3039)；
+          this_module 必须仍是 640。
+
+diff --git a/mt76x2/usb.c b/mt76x2/usb.c
+--- a/mt76x2/usb.c
++++ b/mt76x2/usb.c
+@@ -10,6 +10,30 @@
+ 
+ #include "mt76x2u.h"
+ 
++/* MT7612U 在 SuperSpeed 下不能发超过 3072 字节的 TX 帧（TXWI + 802.11 帧）。
++ * 只有 A-MSDU 聚合能达到这个长度，所以按 3072 - 22(TXWI+pad) - 11(mac80211
++ * 少算的 subframe 开销) = 3039 限制每个 TID 的 A-MSDU 长度。
++ * 上游：https://github.com/openwrt/mt76/issues/405
++ */
++#define MT76X2U_SS_MAX_AMSDU_LEN	(3072 - 22 - 11)
++
++static int
++mt76x2u_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
++		struct ieee80211_sta *sta)
++{
++	struct usb_device *udev =
++		interface_to_usbdev(to_usb_interface(mdev->dev));
++	int i;
++
++	if (udev->speed >= USB_SPEED_SUPER) {
++		for (i = 0; i < ARRAY_SIZE(sta->deflink.agg.max_tid_amsdu_len); i++)
++			sta->deflink.agg.max_tid_amsdu_len[i] =
++				MT76X2U_SS_MAX_AMSDU_LEN;
++		ieee80211_sta_recalc_aggregates(sta);
++	}
++
++	return mt76x02_sta_add(mdev, vif, sta);
++}
++
+ static const struct ieee80211_ops mt76x2u_ops = {
+ 	.tx = mt76x02_tx,
+ 	.start = mt76x2u_start,
+@@ -25,7 +49,7 @@ static const struct ieee80211_ops mt76x2u_ops = {
+ 	.sta_state = mt76_sta_state,
+ 	.sta_pre_rcu_remove = mt76_sta_pre_rcu_remove,
+ 	.set_key = mt76x02_set_key,
+-	.sta_add = mt76x02_sta_add,
++	.sta_add = mt76x2u_sta_add,
+ 	.sta_remove = mt76x02_sta_remove,
+ 	.ampdu_action = mt76x02_ampdu_action,
+ 	.set_rts_threshold = mt76x02_set_rts_threshold,

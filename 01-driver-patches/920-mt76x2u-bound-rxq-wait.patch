@@ -1,0 +1,27 @@
+diff --git a/mt76x2/usb_mac.c b/mt76x2/usb_mac.c
+index d0cb511a..50af43c0 100644
+--- a/mt76x2/usb_mac.c
++++ b/mt76x2/usb_mac.c
+@@ -147,8 +147,20 @@ int mt76x2u_mac_stop(struct mt76x02_dev *dev)
+ 		mt76_clear(dev, MT_BBP(CORE, 4), BIT(0));
+ 	}
+ 
+-	/* page count on RxQ */
+-	for (i = 0; i < 200; i++) {
++	/* page count on RxQ.
++	 *
++	 * On some MT7612U parts register 0x0a30 never reads 0, so the early
++	 * break condition never fires and this loop runs its full
++	 * 200 * msleep(50) = 10s timeout with TX and RX disabled. This
++	 * happens after every off-channel scan (mt76x02_sw_scan_complete()
++	 * -> mt76x2u_phy_channel_calibrate() -> mt76x2u_mac_stop()), which
++	 * makes the radio unusable for AP+STA operation on USB adapters and
++	 * produces "MAC RX failed to stop" and "tx urb failed: -71" spam.
++	 * Upstream: https://github.com/openwrt/mt76/issues/1144
++	 *
++	 * Bound the wait to ~1s instead of ~10s.
++	 */
++	for (i = 0; i < 20; i++) {
+ 		if (!(mt76_rr(dev, 0x0430) & 0x00ff0000) &&
+ 		    !(mt76_rr(dev, 0x0a30) & 0xffffffff) &&
+ 		    !(mt76_rr(dev, 0x0a34) & 0xffffffff) &&

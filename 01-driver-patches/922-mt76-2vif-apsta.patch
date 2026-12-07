@@ -1,0 +1,137 @@
+diff --git a/mt76x02_util.c b/mt76x02_util.c
+index e5d9d1bc..ce43d813 100644
+--- a/mt76x02_util.c
++++ b/mt76x02_util.c
+@@ -332,7 +332,47 @@ mt76x02_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+ 
+ 	dev->mt76.vif_mask |= BIT_ULL(idx);
+ 
++	/*
++	 * The chip has a single MT_MAC_ADDR register, and
++	 * MT_RX_FILTR_CFG_PROMISC is really an "only accept frames whose
++	 * destination matches MT_MAC_ADDR" bit: mt76x2u_config() sets it in
++	 * normal operation and only clears it in monitor mode.
++	 *
++	 * With an AP and a STA vif on the same radio, MT_MAC_ADDR holds the
++	 * STA address, so every frame a client sends to the AP BSSID is
++	 * dropped in hardware. hostapd stays AP-ENABLED and keeps beaconing
++	 * (clients see the AP and reach the auth step) but rx_packets stays
++	 * 0 and clients fail with auth_no_ack_received.
++	 *
++	 * Once a second vif exists, drop the hardware address filter and let
++	 * mac80211 filter in software: it knows both vifs and delivers each
++	 * frame to the right one.
++	 */
++	{
++		int n_vif = 0, b;
++
++		for (b = 0; b < 16; b++)
++			if (dev->mt76.vif_mask & BIT_ULL(b))
++				n_vif++;
++
++		if (n_vif > 1) {
++			dev->mt76.rxfilter &= ~MT_RX_FILTR_CFG_PROMISC;
++			mt76_wr(dev, MT_RX_FILTR_CFG, dev->mt76.rxfilter);
++		}
++	}
++
+ 	mt76x02_vif_init(dev, vif, idx);
++
++	/*
++	 * MT_MAC_ADDR doubles as the transmitter address the hardware inserts
++	 * into frames. With an AP and a STA vif on one radio, keep it equal to
++	 * the AP address: otherwise authentication responses go out with the
++	 * STA address and clients drop them (no ACK, auth never completes).
++	 */
++	if (vif->type == NL80211_IFTYPE_AP) {
++		mt76_wr(dev, MT_MAC_ADDR_DW0, get_unaligned_le32(vif->addr));
++		mt76_wr(dev, MT_MAC_ADDR_DW1, get_unaligned_le16(vif->addr + 4));
++	}
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(mt76x02_add_interface);
+@@ -344,6 +384,29 @@ void mt76x02_remove_interface(struct ieee80211_hw *hw,
+ 	struct mt76x02_vif *mvif = (struct mt76x02_vif *)vif->drv_priv;
+ 
+ 	dev->mt76.vif_mask &= ~BIT_ULL(mvif->idx);
++
++	/* AP gone: put the device address back into MT_MAC_ADDR. */
++	if (vif->type == NL80211_IFTYPE_AP) {
++		mt76_wr(dev, MT_MAC_ADDR_DW0,
++			get_unaligned_le32(dev->mphy.macaddr));
++		mt76_wr(dev, MT_MAC_ADDR_DW1,
++			get_unaligned_le16(dev->mphy.macaddr + 4));
++	}
++
++	/* Back to a single vif: restore the hardware address filter. */
++	{
++		int n_vif = 0, b;
++
++		for (b = 0; b < 16; b++)
++			if (dev->mt76.vif_mask & BIT_ULL(b))
++				n_vif++;
++
++		if (n_vif <= 1) {
++			dev->mt76.rxfilter |= MT_RX_FILTR_CFG_PROMISC;
++			mt76_wr(dev, MT_RX_FILTR_CFG, dev->mt76.rxfilter);
++		}
++	}
++
+ 	rcu_assign_pointer(dev->mt76.wcid[mvif->group_wcid.idx], NULL);
+ 	mt76_wcid_cleanup(&dev->mt76, &mvif->group_wcid);
+ }
+@@ -687,8 +750,31 @@ void mt76x02_config_mac_addr_list(struct mt76x02_dev *dev)
+ 		if (!i)
+ 			continue;
+ 
++		/*
++		 * Derive the extra addresses so that they stay inside the
++		 * range mt76x02_add_interface() can map to a vif index.
++		 *
++		 * That function computes
++		 *   idx = 1 + (((base[0] ^ addr[0]) >> 2) & 7)
++		 * for any address with BIT(1) set, and AP-type vifs need
++		 * idx <= 7 while STATION-type vifs get idx += 8.
++		 *
++		 * The original code did
++		 *   addr[0] |= BIT(1); addr[0] ^= ((i - 1) << 2);
++		 * which for i = 1 flips bits 2..3 of the base address. That
++		 * keeps every derived address inside the same /4 MAC block as
++		 * the base address, so all of them collide on the hardware
++		 * single-address registers and on the (broken, always-zero on
++		 * MT7612U USB) APC BSSID slots.
++		 *
++		 * Use a fixed stride instead: bit 1 set (required for the vif
++		 * index formula) plus a distinct bits 2..4 pattern per slot.
++		 * Keeps the locally-administered bit set and never derives the
++		 * broadcast or multicast forms.
++		 */
+ 		addr[0] |= BIT(1);
+-		addr[0] ^= ((i - 1) << 2);
++		addr[0] &= ~GENMASK(4, 2);
++		addr[0] |= ((i & 7) << 2);
+ 	}
+ 	wiphy->addresses = dev->macaddr_list;
+ 	wiphy->n_addresses = ARRAY_SIZE(dev->macaddr_list);
+diff --git a/mt76x2/usb_init.c b/mt76x2/usb_init.c
+index 41778a8e..de5b48cb 100644
+--- a/mt76x2/usb_init.c
++++ b/mt76x2/usb_init.c
+@@ -216,6 +216,17 @@ int mt76x2u_register_device(struct mt76x02_dev *dev)
+ 	if (err < 0)
+ 		goto fail;
+ 
++	/*
++	 * USB parts never declared the spare MAC addresses to mac80211.
++	 * The PCI variant does this right after mt76x2_init_hardware()
++	 * (mt76x2/pci_init.c), the USB variant was missing it. Without
++	 * it mac80211 believes the wiphy owns a single address, so a
++	 * second vif (AP + STA on one radio) cannot be given its own
++	 * MAC and the resulting channel context setup leaves one of the
++	 * two interfaces unable to transmit.
++	 */
++	mt76x02_config_mac_addr_list(dev);
++
+ 	/* check hw sg support in order to enable AMSDU */
+ 	hw->max_tx_fragments = dev->mt76.usb.sg_en ? MT_TX_SG_MAX_SIZE : 1;
+ 	switch (dev->mt76.rev) {

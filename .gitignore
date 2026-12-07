@@ -1,0 +1,22 @@
+# 构建产物
+*.o
+*.mod
+*.mod.c
+*.cmd
+.tmp_versions/
+*.symvers
+*.order
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+*~
+
+# 系统
+Thumbs.db
+.DS_Store
+
+# 板子上的运行时状态（不纳入版本管理）
+*.log
+/tmp/

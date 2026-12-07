@@ -1,0 +1,18 @@
+#!/bin/sh /etc/rc.common
+# 双卡方案入口。nanopi 服务已 disable，由本服务接管。
+START=99
+STOP=10
+
+start() {
+    /etc/dual-card.sh up >>/var/log/dual-card.log 2>&1 &
+}
+
+stop() {
+    /etc/dual-card.sh down >>/var/log/dual-card.log 2>&1
+}
+
+restart() {
+    stop
+    sleep 2
+    start
+}
