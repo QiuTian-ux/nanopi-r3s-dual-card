@@ -135,17 +135,15 @@ setup_sta() {
     P13=$(phy_by_substr '3-1.3')
     P11=$(phy_by_substr '3-1.1')
     if [ -n "${P13:-}" ] && _setup_sta_on "$P13" 0; then return 0; fi
-    if [ -n "${P11:-}" ]; then
-        # 注意：3-1.1 如果正在做 AP，必须先拆掉 AP，
-        # 否则同一 phy 上 AP(ch6) 与 STA(ch44) 信道冲突，connect 必失败。
-        log "sta: falling back to 3-1.1 (AP will be torn down, scan allowed)"
-        killall hostapd 2>/dev/null
-        iw dev "$AP_IF" del 2>/dev/null
-        iw dev "$STA_IF" del 2>/dev/null
-        sleep 3
-        _setup_sta_on "$P11" 1 && return 0
-    fi
-    log "sta: all attempts failed"
+
+    # 关键：绝不 fallback 到 3-1.1。
+    # 3-1.1 是 AP 卡，同 phy 上再建 STA 会：
+    #   ① 需要同信道（AP ch149 vs STA ch44，必冲突）
+    #   ② add_interface 覆盖 MT_MAC_ADDR → AP 的 beacon 源地址变错，客户端收不到
+    #   ③ 拆掉 AP 才能建 STA
+    # 所以 STA 只在 3-1.3 上重试。3-1.3 崩了就让上层（watch）走 xhci 复位，
+    # 而不是拿 AP 卡当备份——那样等于用「有热点」换「能上网」，两个都保不住。
+    log "sta: 3-1.3 failed, NOT falling back (would tear down the AP)"
     return 1
 }
 

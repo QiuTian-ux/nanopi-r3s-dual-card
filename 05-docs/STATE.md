@@ -167,3 +167,110 @@ this_module = 640           → 可加载 ✅
    吞吐减半，且需要 922 补丁生效。**这是唯一被实测证明能给客户端提供热点的方式。**
 2. **只做 STA**：板子自己上网 + 代理，无热点。
 3. **换一张专用的 AP 卡**（别用 MT7612U）。
+
+---
+
+## 追查「客户端扫不到热点」的完整三层原因（2026-12-07 夜）
+
+用户反馈「我这边还没看到网出来」，继续挖后发现**不是单一原因**，三层叠加：
+
+### 第 1 层：netifd 的 wifi-scripts 周期拆 phy（**真凶**）
+
+`logread` 里的证据：
+
+```
+21:18:07 radio0: wifi-scripts: Starting
+21:18:07 radio0: command failed: Not supported (-95)
+21:19:07 radio0: wifi-scripts: Tearing down phy0        ← 60 秒后拆 phy
+21:19:07 radio0: Reference error: left-hand side expression is null
+          In /usr/share/hostap/wdev.uc, line 182: `phy = phydev.phy;`
+21:19:07 radio1: wifi-scripts: Tearing down phy3
+```
+
+**闭环**：`/etc/hotplug.d/ieee80211/10-wifi-detect` 内容就是
+
+```sh
+[ "${ACTION}" = "add" ] && { /sbin/wifi config; ubus call network.wireless retry; }
+```
+
+每次 USB 枚举（add 事件）都会让 `/sbin/wifi config` **重新生成** `/etc/config/wireless`
+里的 `radio0 → 3-1.1` / `radio1 → 3-1.3`，netifd 拿它们去配、失败、**60 秒后 `Tearing down phyX`
+把手建的 wlan_ap 连根拆掉**。
+
+**注意**：停 `wpad` 完全挡不住这件事 —— `wifi-scripts` 属于 **netifd**，不是 wpad。
+
+**修法**（已落地）：
+
+```sh
+mv /etc/hotplug.d/ieee80211/10-wifi-detect /root/disabled/10-wifi-detect.off
+cat > /etc/config/wireless <<'EOF'
+# 空配置：无线完全由 /etc/dual-card.sh 手工管理
+EOF
+ubus call network.wireless down
+```
+
+验证：`ubus call network.wireless status` 变成 `{}`，`logread | grep -c "Tearing down"` = **0**，
+`beacon tx` 从 0 变成有值。
+
+### 第 2 层：我自己的 fallback 主动拆 AP
+
+`setup_sta` 原来在 3-1.3 失败时 fallback 到 3-1.1，并且**先 `killall hostapd` + `iw dev wlan_ap del`**：
+
+```
+21:36:10 sta: create failed on phy3
+21:36:10 sta: falling back to 3-1.1 (AP will be torn down)
+21:36:29 ap: skipped (phy phy2 已被 STA 占用)
+```
+
+3-1.3 会周期性崩（`tx urb failed: -71` → `reset SuperSpeed`），于是 fallback 反复执行、
+AP 反复被拆。
+
+**修法**（已落地）：**去掉 fallback**。3-1.3 失败就让它失败，让 watch 走 xhci 复位，
+不用「拆 AP」换「能上网」。同 phy 上 AP+STA 本来就要同信道，ch149 与 ch44 必冲突。
+
+验证：AP 连续 100 秒 `up`，`txurb=0`。
+
+### 第 3 层（未解决）：USB 的 pre-TBTT hrtimer 让 beacon 只 4 个/60 秒
+
+`mt76x02_usb_core.c` 的 USB beacon 路径：
+
+```c
+static void mt76x02u_pre_tbtt_work(struct work_struct *work)
+{
+        ...
+        if (!dev->mt76.beacon_mask || dev->mphy.offchannel)
+                return;          /* ← 直接 return：既不准备 beacon，也不重启 hrtimer */
+        ...
+        mt76x02u_restart_pre_tbtt_timer(dev);
+}
+```
+
+硬件侧检查过**全对**：
+
+| 寄存器 | 值 | 判断 |
+|---|---|---|
+| `MT_BEACON_TIME_CFG (0x1114)` | `0x001f0640` | INTVAL=1600(100ms) / TIMER_EN / TBTT_EN / BEACON_TX 全开 |
+| `MT_BEACON_BASE (0xc000)` | 有内容（帧头 + BSSID `...de90...`） | 已写入 |
+| `MT_MAC_ADDR (0x1008/0c)` | `90:de:80:4e:33:f8` | 正确 |
+| `MT_INT_TIMER_EN (0x112c)` | `0x00000000` | **正常**：USB 用 hrtimer 而非硬件定时器 |
+
+实测 beacon 频率：**4 个 / 60 秒**（应 600 个），`tx` 在 17 停住不动。
+说明 `mt76x02u_pre_tbtt_work` 在入口就 return 了 —— `beacon_mask` 为 0 或 `mphy.offchannel` 为真。
+
+**下一步要查**（未做）：
+- `beacon_mask` 是否被 `mt76x02_mac_set_beacon_enable` 正确置位（`BIT(mvif->idx)`，u8 溢出风险）
+- `mphy.offchannel` 是否被 STA 卡的扫描/连接误置（虽然两张卡不同 phy，但 `offchannel` 是 per-phy 的）
+- 922 补丁改的 `mt76x02_config_mac_addr_list` 是否让 AP 的 vif idx 落到 8-15（导致 `BIT(idx)` 在 u8 里溢出为 0）
+
+### 结论
+
+| 层 | 状态 |
+|---|---|
+| netifd 周期拆 phy | **已修**（移走 hotplug + 清空 wireless） |
+| fallback 拆 AP | **已修**（去掉 fallback） |
+| USB pre-TBTT hrtimer 不跑 → beacon 稀疏 | **未解决**（需要继续查 beacon_mask / offchannel） |
+
+**当前可用**：STA 通（172.16.190.124）、代理通（69.8.140.87）、AP 接口稳定存在但**广播稀疏到客户端扫不到**。
+
+**建议**：如果急需热点，回到 **单卡 AP+STA**（11-29 实测「笔记本能看到 99% 信号」并成功连接），
+那条路径的 beacon 是正常的；双卡 AP 需要再攻第 3 层。
