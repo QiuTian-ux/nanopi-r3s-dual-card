@@ -18,7 +18,15 @@ dmesg 有 `mt76x02u_mcu_wait_resp failed with -71` + `usb X: reset SuperSpeed US
 
 **判据**：这是**射频校准命令不返回**。见 `DIAGNOSIS-TXLOFT.md`。
 
-**处置**：打 921 补丁（跳过 `LC`/`TX_LOFT`/`TXIQ`/`RXIQC_FI`）。
+**处置**：打开 `skip_rf_cal` 参数（跳过 `LC`/`TX_LOFT`/`TXIQ`/`RXIQC_FI`）：
+
+```sh
+echo 1 > /sys/module/mt76x2u/parameters/skip_rf_cal
+```
+
+必须是**加载后、接口 up 前**写（校准在 up 时才跑）。OpenWrt 的 modprobe 不认
+`modprobe <mod> <param>=<val>` 语法，`/etc/modprobe.d/*.conf` 与 `/etc/modules.d/*.conf`
+里的 options 行都无效，只能走 sysfs。`dual-card.sh up` 已内置这一步。
 代价是丢校准精度，实测日常无感。
 
 ---
@@ -208,11 +216,11 @@ wifi-scripts: Tearing down phyX
 
 ---
 
-## 五、哪张卡需要 921？
+## 五、该不该打开 skip_rf_cal？
 
-**这是最需要谨慎的一条**——921 会让正常卡丢掉校准精度。
+**默认是关闭的**（走完整射频校准）。只有确认遇到「校准命令不返回」才打开。
 
-按这个顺序判断：
+### 判据（不要凭感觉）
 
 ```sh
 # 1. 先确认这张卡是哪张（USB 路径，不是 phy 编号）
@@ -220,21 +228,41 @@ for p in /sys/class/ieee80211/*; do
     echo "${p##*/} -> $(readlink -f $p/device | sed 's|.*/usb[0-9]/||')"
 done
 
-# 2. 用不带 921 的模块，只 up 不 connect
+# 2. 确认参数当前是关的
+cat /sys/module/mt76x2u/parameters/skip_rf_cal      # 应为 N
+
+# 3. 只建接口不 connect，看它能不能活下来
 P=<那张卡的 phy>
 iw phy "$P" interface add t type managed
 ip link set t up
 sleep 6
 
-# 3. 判据
-cat /sys/class/net/t/operstate        # down/up = 正常；空 = 已消失，需要 921
-dmesg | tail -5 | grep -c mcu_wait_resp   # >0 = 需要 921
+# 4. 判据
+cat /sys/class/net/t/operstate           # down/up = 正常；空 = 已消失
+dmesg | tail -5 | grep mcu_wait_resp     # >0 = 需要打开
 ```
 
-**如果两张卡都健康** → 不要打 921，用 920 + 922 + 924 就够。
+### 三种情况的处置
 
-**如果只有其中一张不健康** → 只能两张都用 921 版模块（同一份 .ko 服务两张卡），
-或者物理上只插健康的那张 + 接受单卡。
+| 情况 | 做法 |
+|---|---|
+| **两张卡都健康** | 保持默认（`skip_rf_cal=0`），走完整校准，发射频谱质量最好 |
+| **只有一张不健康** | 打开参数。代价是**健康那张也会跳过校准**（参数是模块级的，没法按卡区分） |
+| **想按卡区分** | 需要在驱动里按 MAC 或 USB 路径判断——**未实现，属于未验证方向** |
 
-> 想做到"只有坏卡跳过校准"需要在驱动里按 MAC 或 USB 路径判断，
-> 属于可行性未验证的方向，本仓库没做。
+### 打开方式
+
+```sh
+echo 1 > /sys/module/mt76x2u/parameters/skip_rf_cal
+cat /sys/module/mt76x2u/parameters/skip_rf_cal     # 应显示 Y
+```
+
+**必须在接口 up 之前写**（校准在 up 时才跑，不是模块加载时）。
+`03-board-scripts/dual-card.sh` 的 `up` 分支已经内置这一步，所以只要用脚本起就会自动打开。
+
+要长期关掉（换好卡时）：删掉 `dual-card.sh` 里那段 sysfs 写入即可。
+
+### 已知代价
+
+TX LO 泄漏与 IQ 不平衡不再校准。实测关联 -55dBm / rx 360Mbps / tx 400Mbps /
+ping 18-21ms / DNS 正常，日常使用无感；但**没有仪器量化频谱差异**，属于已知未验证项。
