@@ -33,7 +33,7 @@ MT7612U 在 USB3（SuperSpeed）下直接跑 OpenWrt，会遇到一连串看起�
 ```
 01-driver-patches/     驱动补丁（git diff 格式，按现象分类）
   ├── 920-mt76x2u-bound-rxq-wait.patch        RxQ 等待从 200 收窄到 20（修 scan 卡死）
-  ├── 921-mt76x2u-skip-rf-calibration.patch   跳过射频校准（修"接口 up 就消失"）
+  ├── 921-mt76x2u-rf-cal-module-param.patch   射频校准开关（默认关；坏卡才开）
   ├── 922-mt76-2vif-apsta.patch               单卡 AP+STA 的 RX 过滤 + MAC 处理
   ├── 924-mt76x2u-ss-amsdu-limit.patch        SuperSpeed 下限制 A-MSDU 到 3039 字节
   └── debug/
@@ -47,7 +47,8 @@ MT7612U 在 USB3（SuperSpeed）下直接跑 OpenWrt，会遇到一连串看起�
   ├── dual-card.sh            总控（up/sta/ap/tproxy/sbin/watch/recover/probe/status/down）
   ├── init.d/dual-card        procd 开机自启
   ├── hostapd-dual.conf       AP 配置
-  └── sing-box/config.json    代理配置（密钥已替换为占位符）
+  ├── sing-box/config.json    代理配置（密钥已替换为占位符）
+  └── sysctl/99-wifi-tune.conf   TCP 缓冲/拥塞参数
 
 04-host-tools/         电脑侧工具（编译 / 部署 / 验证）
   ├── build-driver.sh         在 WSL 里用 OpenWrt 构建树编 mt76
@@ -65,6 +66,30 @@ MT7612U 在 USB3（SuperSpeed）下直接跑 OpenWrt，会遇到一连串看起�
 ---
 
 ## 快速开始
+
+### 第 0 步（必须先做）：替换所有占位符
+
+**仓库里的配置是脱敏过的，直接用会连不上。**
+
+| 文件 | 占位符 | 填什么 |
+|---|---|---|
+| `03-board-scripts/hostapd-dual.conf` | `<WIFI_PASSWORD>` | 你的热点密码（8 位以上） |
+| 同上 | `ssid=` 后面的中文 | 你的热点名（默认已是 `我言秋日胜春朝`） |
+| `03-board-scripts/sing-box/config.json` | `<SERVER_IP>` | VPS 地址 |
+| 同上 | `<VLESS_UUID>` | VLESS UUID |
+| 同上 | `<REALITY_PUBLIC_KEY>` | Reality public key |
+| 同上 | `<REALITY_SHORT_ID>` | Reality short id |
+| 同上 | `<HY2_PASSWORD>` | hysteria2 密码（不用这个出站就整段删掉） |
+| `03-board-scripts/dual-card.sh` | `HOTSPOT_PASS` | 与 hostapd 里一致 |
+
+一条命令检查还有没有漏：
+
+```sh
+grep -rn '<[A-Z_]*>' 03-board-scripts/ || echo "全部替换完成"
+```
+
+> ⚠️ 注意 `dual-card.sh` 每次 `up` 都会**按常量重写** `/etc/hostapd-dual.conf`。
+> 所以密码要改在**脚本常量**里（`HOTSPOT_PASS`），只改 conf 文件会被覆盖。
 
 ### A. 只想用（不编译）
 
@@ -139,13 +164,35 @@ sleep 12
 ## 已验证 / 未验证
 
 **已验证**（见 `05-docs/STATE.md`）：
-- 双卡同时在线、连续 300 秒零 `mcu_wait_resp` / 零 `reset`
-- 重启后自动恢复（xhci 复位 → AP → STA → tproxy → sing-box）
-- STA 关联 + DHCP + ping + DNS + Reality 出口全通
+- 双卡同时在线，连续 **83 分钟**零 `mcu_wait_resp` / 零 `reset`
+- 重启后自动恢复（`skip_rf_cal` 设置 → xhci 复位 → AP → STA → tproxy → sing-box），全程约 60 秒
+- STA 关联 + DHCP（172.16.190.124）+ ping 18-21ms + DNS + Reality 出口（`<SERVER_IP>`）
 - AP 桥接到 `br-lan`，`dnsmasq` 正常下发
+- 四个 patch 在纯净源码树上 `git apply --check` + 组合应用全部通过
+- 预编译模块 `this_module=640`、四个补丁特征全部命中（`verify-modules.py` GATE PASS）
 
-**未验证**：
-- 手机实际连 AP 后能否上网（需要真机；链路理论上完整：`br-lan` 含 `wlan_ap`、wan 域含 `wwan0`、`masq=1`）
+**未验证（诚实列出）**：
+- **手机实际连 AP 后能否上网** —— 需要真机。链路要素齐备（`br-lan` 含 `wlan_ap`、
+  wan 域含 `wwan0`、`masq=1`、`dnsmasq` 在跑），但没有客户端实测过。
+- **921 跳过的校准对发射频谱的实际影响** —— 没有仪器量化。日常使用（关联/收发/IP/DNS/代理）
+  实测正常，但 TX LO 泄漏与 IQ 不平衡确实没校准。
+- **网速「调优」是否真的有效** —— 测到的 71 Mbps（8 并发）/ 22 Mbps（单连接）是**调优前**的数据；
+  调优后复测被 Cloudflare 限流，拿不到有效对比数字。Sysctl 配置见
+  `03-board-scripts/sysctl/99-wifi-tune.conf`，改动本身无害，但**别指望它突破校园网出口上限**。
+
+## 网速实测（供参考，标明口径）
+
+| 场景 | 结果 |
+|---|---|
+| 8 并发经代理（Cloudflare） | **71 Mbps** ← 接近校园网 70 Mbps 出口上限 |
+| 4 并发经代理 | 51 Mbps |
+| 单连接经代理 | 22 Mbps ← 受 RTT(20ms) × 窗口限制 |
+| 4 并发直连国内镜像 | 33 Mbps ← 镜像站自身限速 |
+| 无线侧 | `tx retries` 20 秒只涨 1、信号 -50 dBm → 射频健康 |
+| CPU / 内存 | load 0.12、空闲 773 MB → 不是瓶颈 |
+
+**结论**：瓶颈在校园网出口（70 Mbps 量级）与单连接 BDP，不在无线链路、不在板子 CPU。
+内核没有 `tcp_bbr` 模块（`modprobe` 失败，只有 reno/cubic），所以无法用 BBR 改善单连接。
 
 ---
 

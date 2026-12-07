@@ -39,7 +39,13 @@ for (i = 0; i < 200; i++) {
 
 ---
 
-## 921 · 跳过射频校准（**这是修"坏卡"的那一条**）
+## 921 · 跳过射频校准（**这是修"坏卡"的那一条**，默认关闭）
+
+> 文件：`921-mt76x2u-rf-cal-module-param.patch`
+>
+> **默认行为不变**（`skip_rf_cal=0`，走完整校准）。只有显式打开才会跳过。
+> 早期版本曾无条件跳过，那会让**所有**卡（含好卡、含未来换上的新卡）静默丢失校准精度，
+> 已改掉。
 
 **文件**：`mt76x2/usb_phy.c` · **对应现象**：接口 `ip link up` 后 1 秒消失
 
@@ -73,13 +79,64 @@ send cmd=0x1f seq=7 data=08 00 f7 51 07 ... → wait ret=-110    300ms 超时
 跳过这组需要 PA/LO 参与的校准（`LC` / `TX_LOFT` / `TXIQ` / `RXIQC_FI`），
 只保留 `TEMP_SENSOR` / `TX_SHAPING` / `TSSI`，射频就能以未校准状态启动并正常工作。
 
-**代价**：TX LO 泄漏与 IQ 不平衡未校准，发射频谱质量不如正常卡。
-**实测**：关联 -55dBm、rx 180Mbps / tx 400Mbps、ping 18-21ms、DNS 正常，日常使用无感。
+### 怎么打开（**这里有个 OpenWrt 的坑**）
 
-⚠️ 如果两张卡都是好的，**不要打这个补丁**——正常卡打上会白丢校准精度。
-判断方法见 `05-docs/TROUBLESHOOTING.md` 的"哪张卡需要 921"。
+补丁把它做成了模块参数 `skip_rf_cal`（bool，默认 0，权限 0644）。
 
-**验证**：反汇编里 `mov w1, #0x7` 的调用点应为 0。
+**OpenWrt 的 `modprobe` 是 `/sbin/kmodloader`，它不接受 `modprobe <mod> <param>=<val>` 语法**，
+`/etc/modprobe.d/*.conf` 里的 `options` 行也不生效（实测写了、重载后参数仍是 `N`）。
+唯一可靠的方式是**在模块加载后、接口 up 前写 sysfs**：
+
+```sh
+echo 1 > /sys/module/mt76x2u/parameters/skip_rf_cal
+cat /sys/module/mt76x2u/parameters/skip_rf_cal   # 应显示 Y
+```
+
+**为什么来得及**：`mt76x2u_phy_channel_calibrate()` 是在「接口 up / 换信道」时才被调用，
+不是模块加载时。所以只要在 `ip link set up` 之前写进去就有效。
+
+`03-board-scripts/dual-card.sh` 的 `up` 分支已经内置这一步：
+
+```sh
+if [ -w /sys/module/mt76x2u/parameters/skip_rf_cal ]; then
+    echo 1 > /sys/module/mt76x2u/parameters/skip_rf_cal 2>/dev/null
+    log "module: skip_rf_cal=$(cat /sys/module/mt76x2u/parameters/skip_rf_cal)"
+fi
+```
+
+**好卡请删掉这一段**（或把 `1` 改成 `0`），让它走完整校准。
+
+### 代价
+
+TX LO 泄漏与 IQ 不平衡未校准，发射频谱质量不如正常卡。
+**实测**：关联 -55dBm、rx 180→360Mbps / tx 400Mbps、ping 18-21ms、DNS 正常，日常使用无感。
+但**没有仪器量化频谱差异**——这是已知未验证项。
+
+⚠️ 如果两张卡都是好的，**不要打开这个参数**。
+判断该不该打开见 `05-docs/TROUBLESHOOTING.md` 的「哪张卡需要 921」。
+
+### 验证
+
+**行为验证**（唯一可靠的方式）：
+
+```sh
+# 1. 参数生效了吗
+cat /sys/module/mt76x2u/parameters/skip_rf_cal    # 1 → Y
+
+# 2. 接口能不能活下来
+iw phy <3-1.3 的 phy> interface add t type managed
+ip link set t up
+sleep 6
+cat /sys/class/net/t/operstate    # 有值（down/up）= 正常；空 = 卡还崩
+
+# 3. 崩溃计数没涨
+dmesg | grep -c mcu_wait_resp
+```
+
+**不要用反汇编判据**：参数化之后编译器会改指令形态，
+`mov w1, #0x7` 在默认路径里也不一定以原来的形式出现（实测 0 次），
+所以旧的那条「op7 调用点应为 0」已经失效。
+`04-host-tools/verify-modules.py` 已改成检查 `skip_rf_cal` 字符串 + `modinfo -F parm`。
 
 ---
 

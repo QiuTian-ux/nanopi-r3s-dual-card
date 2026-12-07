@@ -337,6 +337,16 @@ status() {
 case "${1:-up}" in
     up)
         stop_wifi_scripts
+        # 本机 3-1.3 那张卡在 MCU_CAL_TX_LOFT/TXIQ/RXIQC_FI 这组射频校准命令上
+        # 不返回响应（300ms 超时 -> 端点 STALL -> USB reset -> 接口 up 后消失）。
+        # 驱动侧已把它做成 module_param（默认 0 = 走完整校准）。
+        # 校准发生在「接口 up」时、不是模块加载时，所以在这里写 sysfs 就来得及
+        # ——OpenWrt 的 kmodloader 不认 modprobe 的参数语法，只能走这条路。
+        # 好卡请删掉下面这一行（会走完整校准，发射频谱质量更好）。
+        if [ -w /sys/module/mt76x2u/parameters/skip_rf_cal ]; then
+            echo 1 > /sys/module/mt76x2u/parameters/skip_rf_cal 2>/dev/null
+            log "module: skip_rf_cal=$(cat /sys/module/mt76x2u/parameters/skip_rf_cal 2>/dev/null)"
+        fi
         # 开机时 3-1.3 常处于"崩过"的坏态（hub 外接供电，重启不断卡电），
         # 先做一次 xhci unbind/bind（软件 USB 断电），这是唯一有效的复位手段。
         # 代价：所有 USB 设备重新枚举约 20 秒，AP 也必须在这之后重建。

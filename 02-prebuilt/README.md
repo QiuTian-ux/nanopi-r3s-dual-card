@@ -4,12 +4,12 @@
 
 ```
 k6.12.112-rockchip-armv8/
-├── mt76.ko            1159872B
-├── mt76-usb.ko         187800B
-├── mt76x02-lib.ko      655784B
-├── mt76x02-usb.ko      145808B
-├── mt76x2-common.ko    227968B
-├── mt76x2u.ko          228136B   ← 四个补丁都在这一个里
+─── mt76.ko            1159872B
+─── mt76-usb.ko         187800B
+─── mt76x02-lib.ko      655784B
+─── mt76x02-usb.ko      145808B
+─── mt76x2-common.ko    227968B
+─── mt76x2u.ko          228136B   ← 四个补丁都在这一个里
 └── SHA256SUMS
 ```
 

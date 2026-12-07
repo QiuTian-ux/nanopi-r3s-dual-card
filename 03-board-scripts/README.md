@@ -85,6 +85,59 @@ AP  卡 = 3-1.1
 
 ---
 
+**6. `up` 开头要写 `skip_rf_cal` 参数**
+
+```sh
+if [ -w /sys/module/mt76x2u/parameters/skip_rf_cal ]; then
+    echo 1 > /sys/module/mt76x2u/parameters/skip_rf_cal 2>/dev/null
+    log "module: skip_rf_cal=$(cat /sys/module/mt76x2u/parameters/skip_rf_cal)"
+fi
+```
+
+**为什么不用 modprobe 参数**：OpenWrt 的 `modprobe` 是 `/sbin/kmodloader`，
+`modprobe mt76x2u skip_rf_cal=1` 实测无效，`/etc/modprobe.d/*.conf` 的 `options` 行也无效，
+`/etc/modules.d/*.conf` 里写 `mt76x2u skip_rf_cal=1` 同样无效（重载后读回来仍是 `N`）。
+**只有加载后写 sysfs 有效** —— 因为校准是在「接口 up」时才跑，不是模块加载时。
+
+**好卡要删掉这一段**，让它走完整校准。
+
+---
+
+## sysctl/99-wifi-tune.conf
+
+TCP 缓冲与拥塞参数，放 `/etc/sysctl.d/`。
+
+```sh
+cp sysctl/99-wifi-tune.conf /etc/sysctl.d/
+sysctl -p /etc/sysctl.d/99-wifi-tune.conf
+```
+
+改的是：`rmem_max/wmem_max` 208KB→8MB、`tcp_rmem/wmem` 上限 8MB、
+`tcp_slow_start_after_idle=0`、`tcp_mtu_probing=1`、`netdev_max_backlog=4096`、
+`tcp_notsent_lowat=131072`、`tcp_fastopen=3`。
+
+**别指望它突破上限**：实测 8 并发 71 Mbps 已接近校园网出口（70 Mbps 量级），
+单连接 22 Mbps 受 RTT(20ms)×窗口限制。内核没有 `tcp_bbr`（`modprobe` 失败，只有 reno/cubic），
+所以单连接没法用 BBR 改善。这些参数**调优后的效果未经验证**（复测被 Cloudflare 限流）。
+
+---
+
+## 配置里的占位符
+
+`hostapd-dual.conf` 与 `sing-box/config.json` 是**脱敏过的**，直接 deploy 会不可用：
+
+```sh
+grep -rn '<[A-Z_]*>' . || echo "全部替换完成"
+```
+
+要替换的：`<WIFI_PASSWORD>` / `<SERVER_IP>` / `<VLESS_UUID>` / `<REALITY_PUBLIC_KEY>` /
+`<REALITY_SHORT_ID>` / `<HY2_PASSWORD>`。
+
+⚠️ `hostapd-dual.conf` 每次 `up` 都会被 `dual-card.sh` 按常量重写，
+**所以密码要改脚本里的 `HOTSPOT_PASS`**，改 conf 文件会被覆盖。
+
+---
+
 ## init.d/dual-card
 
 procd 开机脚本，S99 启动：

@@ -72,9 +72,25 @@ def check_patches(path, rep):
     n_rxq = len(re.findall(r"mov\s+w20,\s+#0x14\b", text))
     rep.append(f"  [{'OK' if n_rxq else '??'}] 920 RxQ 等待 20 (mov w20,#0x14) ×{n_rxq}")
 
-    # 921: 射频校准调用点应消失（op 7 = TX_LOFT 作为 w1 立即数）
-    n_cal7 = len(re.findall(r"mov\s+w1,\s+#0x7\s*$", text, re.MULTILINE))
-    rep.append(f"  [{'OK' if n_cal7 == 0 else '??'}] 921 跳过射频校准 (op7 调用点 ×{n_cal7}，应为 0)")
+    # 921: 现在是 module_param，靠「参数名 + modinfo parm」判定，不再看 op7
+    # （参数化后编译器会改指令形态，op7 不再以 mov w1,#0x7 出现，那条判据已失效）
+    raw = open(path, "rb").read()
+    has_param = b"skip_rf_cal" in raw
+    rep.append(f"  [{'OK' if has_param else '??'}] 921 参数 skip_rf_cal 已编入")
+
+    parm_ok = False
+    tool = shutil.which("modinfo")
+    if tool:
+        try:
+            out = subprocess.run([tool, "-F", "parm", path],
+                                 capture_output=True, text=True, timeout=30).stdout
+            parm_ok = "skip_rf_cal" in out
+        except Exception:
+            parm_ok = False
+    if tool:
+        rep.append(f"  [{'OK' if parm_ok else '??'}] 921 modinfo 声明 skip_rf_cal: (bool)")
+    else:
+        rep.append("  [跳过] 没有 modinfo，未验证参数声明")
 
     # 924 的符号
     sym = "mt76x2u_sta_add" in text or "mt76x2u_sta_add" in str(objdump_symbols(path))

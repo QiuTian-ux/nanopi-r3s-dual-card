@@ -2,12 +2,12 @@
 
 ## 硬件
 
-| 项 | 值 |
-|---|---|
-| 板子 | NanoPi R3S（FriendlyWrt 25.12.6 / Linux 6.12.112 / busybox 1.37） |
-| 无线卡 | MT7612U `0e8d:7612` × 2，经 USB3 hub（`2109:0817` VIA VL817，外接供电）接入 |
-| STA 卡 | USB 路径 `3-1.3`（带 CD-ROM autorun 那张），原生 MAC `24:69:8e:14:a9:a7` |
-| AP 卡 | USB 路径 `3-1.1`，原生 MAC `90:de:80:4e:33:f8` |
+  项   值  
+ --- --- 
+  板子   NanoPi R3S（FriendlyWrt 25.12.6 / Linux 6.12.112 / busybox 1.37）  
+  无线卡   MT7612U `0e8d:7612` × 2，经 USB3 hub（`2109:0817` VIA VL817，外接供电）接入  
+  STA 卡   USB 路径 `3-1.3`（带 CD-ROM autorun 那张），原生 MAC `24:69:8e:14:a9:a7`  
+  AP 卡   USB 路径 `3-1.1`，原生 MAC `90:de:80:4e:33:f8`  
 
 **两台设备描述符完全一致**：`bcdDevice 0100` / `800mA` / `bmAttributes a0` / `version 3.00` /
 固件 `ROM patch 20141115060606a` / `Firmware Version 0.0.00` / `Build Time 201607111443`。
@@ -43,16 +43,32 @@ AP:  channel 149 (5745 MHz), width: 80 MHz, center1 5775 MHz
 
 ## 部署的模块（四个生产补丁）
 
-| 模块 | 大小 | md5 |
-|---|---|---|
-| mt76.ko | 1159872 | `02c760d45d12` |
-| mt76-usb.ko | 187800 | `1e0fe264cc35` |
-| mt76x02-lib.ko | 655784 | `b2e41cb67bbe` |
-| mt76x02-usb.ko | 145808 | `edc81376cb83` |
-| mt76x2-common.ko | 227968 | `147df4034493` |
-| **mt76x2u.ko** | **228136** | **`c67cb6356929`** |
+  模块   大小   md5  
+ --- --- --- 
+  mt76.ko   1159872   `02c760d45d12`  
+  mt76-usb.ko   187800   `1e0fe264cc35`  
+  mt76x02-lib.ko   655784   `b2e41cb67bbe`  
+  mt76x02-usb.ko   145808   `edc81376cb83`  
+  mt76x2-common.ko   227968   `147df4034493`  
+  **mt76x2u.ko**   **238840**   **`327e32b20d02`**  
 
-补丁生效验证（反汇编）：
+补丁生效验证：
+
+```
+this_module = 640            → 可加载 ✅
+SHA256SUMS 逐文件校验         → ✅
+mov w4, #0xbdf (#3039)       → 924 A-MSDU 限制 ✅
+mov w20, #0x14 (#20)         → 920 RxQ 等待 ✅
+字符串 skip_rf_cal            → 921 参数已编入 ✅
+modinfo -F parm              → skip_rf_cal: (bool) ✅
+符号 mt76x2u_sta_add          → 924 ✅
+```
+
+> **注意 921 的判据变了**：参数化之后编译器会改指令形态，
+> 旧的「`mov w1,#0x7` 调用点应为 0」已失效（实测默认路径里也是 0 次）。
+> 现在靠 `skip_rf_cal` 字符串 + `modinfo -F parm` 判定，行为验证见 01-driver-patches/README.md。
+
+旧版反汇编记录（参数化之前，供对照）：
 
 ```
 mov w4, #0xbdf (#3039)      → 924 A-MSDU 限制 ✅
@@ -66,14 +82,14 @@ this_module = 640           → 可加载 ✅
 
 ## 板上资产
 
-| 路径 | 说明 |
-|---|---|
-| `/etc/dual-card.sh` | 总控（15018B，md5 `6604bc48…`） |
-| `/etc/init.d/dual-card` | procd 自启，已 enable |
-| `/etc/hostapd-dual.conf` | AP 配置（每次 up 会被脚本重写） |
-| `/etc/sing-box/config.json` | 代理配置 |
-| `/root/ko-backup-*` | 模块回滚副本（多个时间戳） |
-| `/var/log/dual-card.log` | 运行日志 |
+  路径   说明  
+ --- --- 
+  `/etc/dual-card.sh`   总控（15018B，md5 `6604bc48…`）  
+  `/etc/init.d/dual-card`   procd 自启，已 enable  
+  `/etc/hostapd-dual.conf`   AP 配置（每次 up 会被脚本重写）  
+  `/etc/sing-box/config.json`   代理配置  
+  `/root/ko-backup-*`   模块回滚副本（多个时间戳）  
+  `/var/log/dual-card.log`   运行日志  
 
 **已停机**：`wpad`（stop + disable）、`nanopi`（disable）、`usbmode`（disable）。
 
