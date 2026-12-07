@@ -274,3 +274,62 @@ static void mt76x02u_pre_tbtt_work(struct work_struct *work)
 
 **建议**：如果急需热点，回到 **单卡 AP+STA**（11-29 实测「笔记本能看到 99% 信号」并成功连接），
 那条路径的 beacon 是正常的；双卡 AP 需要再攻第 3 层。
+
+---
+
+## 第 3 层已解决：VHT80 是 beacon 不发的直接原因（2026-12-07 22:20 定案）
+
+**用户反馈「扫到了」——热点已可用。**
+
+### 之前的误判（必须记住）
+
+我查了 `MT_TX_STA_0` 但用了**错误地址 `0x0a3c`**（常数 0），于是得出「硬件没发 beacon」。
+**真地址是 `MT_TX_STA_0 = 0x170c`，BEACONS 在 bit31-16。** 用对地址后：
+
+| | VHT80 | 20MHz no-HT |
+|---|---|---|
+| `MT_TX_STA_0 (0x170c)` BEACONS | 不增长 | **1885 → 29（持续递增）** |
+| `tx_packets` 30 秒 | **4** | **7115** |
+| 客户端能否扫到 | **不能** | **能（用户实测）** |
+
+### 软件侧一切正常的证据（VHT80 时也一样）
+
+```
+beacon_mask=0x01  offchannel=0  beacon_int=100  enable=1        ← 入口条件全满足
+pre_tbtt_work RUN 每 100ms                                     ← 定时器在跑
+ieee80211_beacon_get 返回 skb len=138                          ← mac80211 给了数据
+mt76x02_write_beacon 成功 addr=0xc000 len=158 slot=1600        ← 写寄存器成功
+```
+
+**结论**：mt76x2u 在 **VHT80（80MHz）** 下 beacon 数据会被正确写进 `MT_BEACON_BASE`，
+但硬件不把它发出去。**20MHz no-HT 下一切正常。** 这是驱动/固件在 80MHz 下的缺陷，
+软件层没有任何东西可调（不需要改驱动）。
+
+### 修法（已固化进 `03-board-scripts/dual-card.sh`）
+
+hostapd 配置里**不要**写这四行：
+
+```
+ieee80211ac=1
+ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]
+vht_oper_chwidth=1
+vht_oper_centr_freq_seg0_idx=155
+```
+
+去掉后 `iw dev wlan_ap info` 显示 `channel 149 (5745 MHz), width: 20 MHz (no HT)` —— 热点正常广播。
+
+### 代价
+
+20MHz 理论 20-40 Mbps。**足以喂满 70 Mbps 的校园网出口**，实际下载体验不受影响。
+不要为了跑分把带宽调回 VHT80 —— 那样热点直接消失。
+
+### 排查顺序沉淀（下次遇到「AP 扫不到」按这个走）
+
+1. `cat /sys/class/net/wlan_ap/operstate` + `iw dev wlan_ap info`（有没有 ssid/channel/type）
+2. `logread | grep "Tearing down"` —— 有就是 **netifd 的 wifi-scripts** 在拆 phy
+   （`/etc/hotplug.d/ieee80211/10-wifi-detect` 的 `/sbin/wifi config` 会重新生成 radio0/radio1）
+3. `dmesg | grep -c mcu_wait_resp` —— 有就是射频校准卡死（921 参数）
+4. **`MT_TX_STA_0 = 0x170c` 的 bit31-16（BEACONS 计数）** —— 这是唯一能区分
+   「硬件没发」与「发了但客户端扫不到（扫描问题）」的判据。**不要再读 0x0a3c。**
+5. `tx_packets` 30 秒 >1000 = 广播正常；= 个位数 = 只发了零星的，检查带宽配置
+6. **带宽降到 20MHz** 再试
