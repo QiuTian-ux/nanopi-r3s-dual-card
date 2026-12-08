@@ -35,6 +35,8 @@ verify)
     ubus call network.wireless status 2>/dev/null | tr -d ' \n' | head -c 40; echo
     printf "  Tearing down 计数:        "
     logread 2>/dev/null | grep -c "Tearing down" || echo 0
+    printf "  uhttpd 监听 80？          "
+    netstat -ltn 2>/dev/null | grep -q ":80 " && echo "是 ✓" || echo "否（脱机时打不开网页）"
     echo
     echo "  期望：10-wifi-detect 否 / radio 否 / status {} / Tearing down 0"
     exit 0
@@ -87,6 +89,18 @@ if [ -f /etc/rc.local ]; then
 fi
 echo "0e8d:7612:jf 05e3:0626:j" > /sys/module/usbcore/parameters/quirks 2>/dev/null || true
 printf "  当前 quirk = "; cat /sys/module/usbcore/parameters/quirks
+
+echo
+echo "=== 5) 启用本地 Web 控制台（uhttpd，脱机也能打开）==="
+# 默认是 disabled 的。不启用就只能 SSH，网页打不开。
+/etc/init.d/uhttpd enable 2>/dev/null && echo "  uhttpd enabled"
+/etc/init.d/uhttpd start 2>/dev/null
+sleep 2
+if netstat -ltn 2>/dev/null | grep -q ":80 "; then
+	echo "  uhttpd 已监听 80/443 ✓"
+else
+	echo "  !! uhttpd 未监听，检查 /etc/config/uhttpd"
+fi
 
 echo
 echo "=== 完成 ==="
