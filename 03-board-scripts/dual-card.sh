@@ -162,19 +162,18 @@ setup_ap() {
         return 1
     fi
 
-    killall hostapd 2>/dev/null
-    sleep 1
-    if ! iw dev "$AP_IF" info >/dev/null 2>&1; then
-        iw phy "$PHY" interface add "$AP_IF" type managed 2>/dev/null
-        sleep 1
-    fi
-    iw dev "$AP_IF" info >/dev/null 2>&1 || { log "ap: create failed"; return 1; }
-
-    ip link set "$AP_IF" down 2>/dev/null
-    CUR=$(cat /sys/class/net/$AP_IF/address 2>/dev/null | tr 'A-Z' 'a-z')
-    [ "$CUR" != "$AP_MAC" ] && ip link set "$AP_IF" address "$AP_MAC" 2>/dev/null
-
-    cat > "$HAP_CONF" <<EOF
+    # ---- 幂等检查 ----
+    # watch_loop 在 STA 崩掉时会走 full-up 路径调本函数。若 AP 本来好好的，
+    # 就不能 killall hostapd 重建——那样会把所有已连客户端踢下线。
+    # 四条同时成立才算「无需重建」：
+    #   ① 按当前常量算出的期望 conf 与磁盘上的一致（cmp）
+    #   ② 接口存在且 operstate=up
+    #   ③ pidfile 里的 hostapd 进程还活着（kill -0）
+    #   ④ 接口 MAC 与 AP_MAC 一致
+    # 注意：重建路径用 cp -f 把 EXPECT 落到 HAP_CONF，保证下次 cmp 必然通过；
+    #       若两边各写一份 heredoc，一个空格差异就会导致每次都误判「变了」而反复重建。
+    EXPECT=/tmp/hap-expected.conf
+    cat > "$EXPECT" <<EOF
 driver=nl80211
 hw_mode=$AP_HWMODE
 channel=$AP_CHANNEL
@@ -191,6 +190,34 @@ ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]
 #vht_oper_chwidth=1
 #vht_oper_centr_freq_seg0_idx=155
 EOF
+    AP_LIVE=0
+    HPID=$(cat /var/run/hostapd-dual.pid 2>/dev/null)
+    if iw dev "$AP_IF" info >/dev/null 2>&1 \
+       && [ "$(cat /sys/class/net/$AP_IF/operstate 2>/dev/null)" = "up" ] \
+       && [ -n "$HPID" ] && kill -0 "$HPID" 2>/dev/null; then
+        AP_LIVE=1
+    fi
+    CUR_MAC=$(cat /sys/class/net/$AP_IF/address 2>/dev/null | tr 'A-Z' 'a-z')
+    WANT_MAC=$(echo "$AP_MAC" | tr 'A-Z' 'a-z')
+    if [ "$AP_LIVE" = "1" ] && cmp -s "$EXPECT" "$HAP_CONF" && [ "$CUR_MAC" = "$WANT_MAC" ]; then
+        log "ap: unchanged, keep running (phy=$PHY ch=$AP_CHANNEL pid=$HPID)"
+        return 0
+    fi
+    # ---- 幂等检查结束 ----
+
+    killall hostapd 2>/dev/null
+    sleep 1
+    if ! iw dev "$AP_IF" info >/dev/null 2>&1; then
+        iw phy "$PHY" interface add "$AP_IF" type managed 2>/dev/null
+        sleep 1
+    fi
+    iw dev "$AP_IF" info >/dev/null 2>&1 || { log "ap: create failed"; return 1; }
+
+    ip link set "$AP_IF" down 2>/dev/null
+    CUR=$(cat /sys/class/net/$AP_IF/address 2>/dev/null | tr 'A-Z' 'a-z')
+    [ "$CUR" != "$WANT_MAC" ] && ip link set "$AP_IF" address "$AP_MAC" 2>/dev/null
+
+    cp -f "$EXPECT" "$HAP_CONF"
 
     hostapd -B -P /var/run/hostapd-dual.pid "$HAP_CONF" >/dev/null 2>&1
     sleep 4
@@ -201,6 +228,7 @@ EOF
     log "ap: failed phy=$PHY"
     return 1
 }
+
 
 setup_tproxy() {
     ip rule del fwmark 1 lookup 100 2>/dev/null

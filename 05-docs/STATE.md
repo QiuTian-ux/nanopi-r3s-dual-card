@@ -417,3 +417,77 @@ shell 把孤立的 `\r`(0x0D) 当成命令名去执行，于是报 not found。�
 **验证**：`awk "/\r/{n++} END{print n+0}"` → 0；末尾字节 `65 73 61 63 0a 0a`（`esac\n\n`）；`sh -n` OK；实跑任意子命令不再出现 not found。
 
 **仓库侧注意**：PowerShell 的 `Set-Content -Encoding utf8` 会把整个文件转成 CRLF（实测 386 行全变 CRLF）。必须用 `[System.IO.File]::WriteAllText($p, $text, [System.Text.UTF8Encoding]::new($false))` 并显式 `Replace("\r\n","\n")`，写完用字节扫描断言 `CRLF==0 且 孤立CR==0`。
+
+---
+
+## setup_ap 幂等化（2026-12-08）
+
+**修的是一个会真实踢客户端的 bug**：`setup_ap` 原来每次都无条件 `killall hostapd` 重建，即使 AP 好好跑着、conf 一字未变。
+
+### 触发路径
+
+`watch_loop` 在 STA 接口消失时走 full-up：
+
+```sh
+if ! iw dev "$STA_IF" info >/dev/null 2>&1; then
+    xhci_recover
+    setup_ap     # ← STA 卡崩了，却把正常运行中的 AP 也 killall 重建
+    setup_sta
+```
+
+STA 卡（MT7612U）崩掉是常事，每次都会把所有已连的 AP 客户端踢下线重连。
+
+### 修法：四条同时成立才跳过重建
+
+```sh
+EXPECT=/tmp/hap-expected.conf   # 按当前常量算出期望 conf
+...
+AP_LIVE=0
+HPID=$(cat /var/run/hostapd-dual.pid 2>/dev/null)
+if iw dev "$AP_IF" info >/dev/null 2>&1 \
+   && [ "$(cat /sys/class/net/$AP_IF/operstate)" = "up" ] \
+   && [ -n "$HPID" ] && kill -0 "$HPID" 2>/dev/null; then
+    AP_LIVE=1
+fi
+CUR_MAC=$(cat /sys/class/net/$AP_IF/address | tr 'A-Z' 'a-z')
+WANT_MAC=$(echo "$AP_MAC" | tr 'A-Z' 'a-z')
+if [ "$AP_LIVE" = "1" ] && cmp -s "$EXPECT" "$HAP_CONF" && [ "$CUR_MAC" = "$WANT_MAC" ]; then
+    log "ap: unchanged, keep running (phy=$PHY ch=$AP_CHANNEL pid=$HPID)"
+    return 0
+fi
+```
+
+四条判据：① `cmp` 期望 conf 与磁盘一致 ② 接口 operstate=up ③ pidfile 进程 `kill -0` 活着 ④ 接口 MAC 与 `AP_MAC` 一致。
+
+### 关键实现细节（否则会永远误判「变了」）
+
+**重建路径用 `cp -f "$EXPECT" "$HAP_CONF"`，不再各写一份 heredoc。**
+两份手写模板哪怕差一个空格，`cmp` 就永远不相等 → 每次都重建 → 幂等完全失效。用同一份文件落地是唯一可靠做法。
+
+### 实测验证（两条路径都过了）
+
+**幂等路径**（连跑 3 次 `dual-card.sh ap`）：
+```
+hostapd PID 全程 8720 未变
+日志: ap: unchanged, keep running (phy=phy4 ch=149 pid=8720)  ×3
+```
+第一次就 skip，说明 EXPECT 模板与现有 conf **字节完全一致**。
+
+**重建路径**（故意往 conf 追加一行 `# DELIBERATE-CORRUPTION-FOR-TEST`）：
+```
+PID 8720 → 9451（重建）
+conf md5 恢复为 5fe5976b2d40ed55a30f8d7b220dce3e
+AP up / ch149 / STA 未受影响（up + IP 172.16.190.124 保持）
+日志: ap: up phy=phy4 ch=149 mac=90:de:80:4e:33:f8 ssid=我言秋日胜春朝
+之后再跑一次 → ap: unchanged, keep running (pid=9451)
+```
+
+### 正确性边界
+
+- **不会掩盖配置变更**：改了 `AP_CHANNEL` / `ht_capab` / `HOTSPOT_PASS` 等常量后，EXPECT 内容变 → `cmp` 不等 → 正常重建（改完跑一次 `dual-card.sh ap` 即生效，不必 reboot）
+- **不会掩盖故障**：hostapd 进程死了（`kill -0` 失败）、接口掉了（operstate≠up）、MAC 被改（wheel）→ 都会重建
+- **只省掉「什么都没变」时的无谓重启**
+
+### 纠正上一轮的一个错误结论
+
+上一轮我曾说「`up` 子命令不重跑 `setup_ap`」——**这个判断是错的**。`up` 分支第 354 行确实调用了 `setup_ap`。当时 conf 没被重写，真实原因是那会儿 USB 路径还是 `3-1.x` 硬编码，`phy_by_substr` 返回空 → `setup_ap` 在 `ap: no phy found` 处**提前 return**，根本没走到写 conf 那一步。修好 USB 路径后 `up` 就能正常重建 AP 了。
