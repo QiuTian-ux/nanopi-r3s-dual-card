@@ -373,7 +373,7 @@ watch_loop() {
     # 纪律（踩过的坑）：幂等 + 指数退避 + 上限 + 只重建缺失的那一个，绝不"为了干净"先删。
     FAIL_AP=0
     FAIL_STA=0
-    COOL=20
+    COOL=10
     log "watch: start (interval=${COOL}s)"
     while :; do
         sleep "$COOL"
@@ -430,7 +430,7 @@ watch_loop() {
                 log "watch: ap down (fail#$FAIL_AP) -> rebuild"
                 if setup_ap; then
                     FAIL_AP=0
-                    COOL=20
+                    COOL=10
                 else
                     FAIL_AP=$((FAIL_AP + 1))
                     COOL=60
@@ -445,7 +445,7 @@ watch_loop() {
             fi
         else
             FAIL_AP=0
-            COOL=20
+            COOL=10
         fi
     done
 }

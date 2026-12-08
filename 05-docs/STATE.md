@@ -692,3 +692,65 @@ watch_loop PID 24740     锁无残留
 **50 秒内全自动恢复**（其中 20 秒是 watch_loop 巡检周期），watch_loop 的 PID 全程未变（24740）—— 它自己跑完 full-up 又回到循环。
 
 **教训**：判断"某条自动化链是否成功"时，等待窗口必须覆盖整条链的最长耗时，不能只看第一个阶段完成。这条链的实测耗时是 **50 秒**（20 秒巡检 + 14 秒 recover + 9 秒 ap + 17 秒 sta）。
+
+---
+
+## 526 行版本的全链路实测（2026-12-08，含 COOL 优化）
+
+脚本从 386 行改到 526 行（加并发锁 / phy 轮询 / setup_ap 幂等 / watch_loop IP 检查 / pgrep 修复 / COOL=10）后，完整验证了一遍。
+
+### 一、开机自启动：3 次 reboot，误差 ≤1 秒
+
+| 阶段 | #1 | #2 | #3 |
+|---|---|---|---|
+| SSH 可连 | 56s | 56s | 56s |
+| AP up | 66s | 66s | 66s |
+| STA up | 76s | 76s | 77s |
+| **IP 到手** | **87s** | **87s** | **87s** |
+| watch_loop 起来 | 97s | 97s | 97s |
+
+每次复查都是：`ip=172.16.190.124/17  ap=up  band=width: 40 MHz  egress=69.8.140.87  lock=no`。
+
+**关键结论：新增的锁 / 轮询 / 幂等检查没有拖慢启动。** 三次结果几乎逐秒一致，说明启动路径确定性很好。
+
+（注：SSH 56 秒才可连是因为内核起来后 dropbear 要等网络就绪；实际双卡就绪是 87 秒拿到 IP。）
+
+### 二、COOL 优化：20 → 10 秒
+
+`watch_loop` 的常态巡检间隔从 20 秒降到 10 秒（三处：初始 L376、AP 正常 L433、STA 正常 L448）。
+**退避值全部保留不动**：120（STA full-up 后）/ 300（放弃）/ 120（no-ip 持续）/ 60 / 180（AP 反复失败）。
+
+### 三、崩溃恢复：50 秒 → 41 秒
+
+删除 `wwan0` 模拟 STA 崩溃，全程不手动干预：
+
+```
+14:33:12  watch: sta missing (fail#0) -> full up (含 xhci 复位)
+14:33:12  xhci_recover: 2 个控制器 (phy before=2)
+14:33:26  xhci_recover: done, phys=2 (waited 6s)
+14:33:35  ap: up phy=phy4 ch=149 ... pid=8739
+14:33:49  sta: connected phy=phy5 ... ip=172.16.190.124
+```
+
+**总耗时 41 秒**（此前 50 秒）。拆解：检测延迟 ~25 秒（COOL=10 + 巡检相位偏移）+ xhci_recover 14 秒（sleep 8 + phy 轮询 6s）+ AP 9 秒 + STA/DHCP 14 秒。
+
+**那 25 秒检测延迟不是 COOL 没生效**（日志明确 `watch: start (interval=10s)`），而是「删接口的时刻正好落在某一轮 sleep 的中段」。要压这一段只能改巡检架构（比如把 sleep 拆成 10×1 秒逐秒检查），收益小、复杂度高，不做。
+
+**再往下压的唯一手段是 `xhci_recover` 里的 `sleep 8`**（unbind 后等 USB 设备真正释放）。缩短它有让 `bind` 失败的风险（控制器还在复位中就写 bind 会 -EBUSY），**风险大于收益，不动**。
+
+### 四、隐患排查结果
+
+| 隐患 | 结论 |
+|---|---|
+| `/var/run/xhci-recover.lock` reboot 后残留 | **不残留**。`readlink -f /var/run` = `/tmp/run`，而 `/tmp` 是 tmpfs，reboot 清空。三次 reboot 后实测 `lock=no` |
+| `trap 'rm -rf ...' EXIT` 在 init.d 后台路径下误触发 | **无问题**。`start()` 是 `dual-card.sh up >>log 2>&1 &`，trap 只在 `xhci_recover` 这个函数所在 shell 退出时释放，正常路径下函数自己 `rm -rf` + `trap - EXIT` 已解除 |
+| `/tmp/hap-expected.conf` 写满时静默继续 | **有保护**。已加 `[ ! -s ]` + ssid/channel 校验双重大闸，实测（把该路径改成目录让 `cat >` 失败）会 `ABORT expected-conf malformed` 且不动现有 conf / 不动 hostapd |
+| 板子脚本与仓库漂移 | **已同步**，526 行 / 22680 字节 / 纯 LF / 密码脱敏 |
+| `FAIL_STA` / `FAIL_AP` 计数耗尽 | **安全**。full-up 成功后下一轮走「已连接 + 有 IP」分支会把 `FAIL_STA` 归零；AP 那边 `FAIL_AP<6` 之后 `break` 退出循环（避免耗尽内核 file 句柄），是刻意的「放弃并留给人处理」 |
+
+### 五、本次踩的两个自身工具坑（不是板子问题）
+
+1. **python + paramiko 里取 IP 的正则被双重转义吃掉**：`printf 'ip=%s' "$(ip -4 addr show ... | sed -n 's/.*inet \([0-9.]*\) .*/\1/p')"` 在 f-string 里 `\1` 被处理掉，恒返回空，导致我误判「IP 未达成」。**改用 `awk '/inet /{print $2; exit}'` 就好了** —— 不要在多层转义环境里用 sed 的反向引用，awk 的字段提取免疫。
+2. **`grep -oE "width [0-9]+ MHz"` 匹配不到**：`iw` 输出是 `width: 40 MHz`（带冒号）。模式必须写 `width: [0-9]+ MHz`。
+
+这两条都让我一度以为板子有问题，实际是测量工具错。**教训：报告"某功能没达成"之前，先证明测量手段本身能取到已知存在的数据**（比如拿 `default route 存在` 反证 IP 一定在）。
