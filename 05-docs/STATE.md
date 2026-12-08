@@ -398,3 +398,22 @@ mcu=0  reset=0
 软件复位救不回来，必须拔 hub 外接电源 10 秒。
 
 **遗留小问题**（不影响功能）：`line 386: : not found` —— 脚本末尾有 CR 残留。
+
+---
+
+## CR 残留清理（2026-12-08）
+
+`/etc/dual-card.sh` 每次执行都报 `line 386: : not found`。根因是文件末尾有一个**只含 `\r` 的独立行**：
+
+```
+... exit 2 ;;.esac...    ← 正常结束（0a）
+                          ← 这一行只有 0d 0a（孤立 CR + LF）
+```
+
+shell 把孤立的 `\r`(0x0D) 当成命令名去执行，于是报 not found。功能不受影响（它在 case 块之后，所有子命令已经跑完），只是每次输出脏一行。
+
+**修法**：`sed -i "s/\r$//" /etc/dual-card.sh` 清掉全文件行尾 CR，孤立 CR 行随之变成空行。
+
+**验证**：`awk "/\r/{n++} END{print n+0}"` → 0；末尾字节 `65 73 61 63 0a 0a`（`esac\n\n`）；`sh -n` OK；实跑任意子命令不再出现 not found。
+
+**仓库侧注意**：PowerShell 的 `Set-Content -Encoding utf8` 会把整个文件转成 CRLF（实测 386 行全变 CRLF）。必须用 `[System.IO.File]::WriteAllText($p, $text, [System.Text.UTF8Encoding]::new($false))` 并显式 `Replace("\r\n","\n")`，写完用字节扫描断言 `CRLF==0 且 孤立CR==0`。
