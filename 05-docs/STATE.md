@@ -491,3 +491,50 @@ AP up / ch149 / STA 未受影响（up + IP 172.16.190.124 保持）
 ### 纠正上一轮的一个错误结论
 
 上一轮我曾说「`up` 子命令不重跑 `setup_ap`」——**这个判断是错的**。`up` 分支第 354 行确实调用了 `setup_ap`。当时 conf 没被重写，真实原因是那会儿 USB 路径还是 `3-1.x` 硬编码，`phy_by_substr` 返回空 → `setup_ap` 在 `ap: no phy found` 处**提前 return**，根本没走到写 conf 那一步。修好 USB 路径后 `up` 就能正常重建 AP 了。
+
+### 修正：这个修复并不能避免「STA 崩掉时 AP 客户端掉线」
+
+初版 STATE.md 里我写「修的是一个会真实踢客户端的 bug」，**这个声明夸大了，审查（course-correction）当场指出矛盾**。实测取证后必须纠正：
+
+```
+phy4 (AP)  -> /sys/devices/platform/fd000000.usb/xhci-hcd.9.auto/usb2/2-1/2-1.1
+phy5 (STA) -> /sys/devices/platform/fd000000.usb/xhci-hcd.9.auto/usb2/2-1/2-1.3
+```
+
+**两张卡在同一个 xhci 控制器（`xhci-hcd.9.auto`）、同一个 hub（`2-1`）下。**
+
+而 `xhci_recover` 做的是控制器级 unbind/bind（两个控制器 `8.auto` + `9.auto` 全做）。所以 `watch_loop` 的 full-up 路径：
+
+```sh
+xhci_recover     # ← 两张卡一起重新枚举，AP 接口此刻已经消失
+setup_ap         # ← 到这里时 AP 必然不存在，幂等检查必然失败
+setup_sta
+```
+
+**幂等检查在这条路径上不生效。** 「STA 崩 → AP 客户端掉」是 USB 拓扑 + xhci 控制器级复位决定的，软件层面无解（除非改成端口级 reset，但 `authorized=0` 实测会让卡消失不 fallback）。
+
+### 幂等检查的真实收益（诚实版）
+
+1. **手动 `dual-card.sh ap` 不再无谓中断** —— 这是主要收益
+2. `watch_loop` 的 AP-down 分支（不调 xhci_recover）里，幂等依然失败（operstate≠up 时本就该重建），所以那里也没收益
+3. 未来若新增「定期确认 AP 在线」之类的调用，不会误踢
+
+**收益不大但改动本身正确、无副作用。** 价值在于它把「重建」从「无条件」变成「有据可依」，不是解决了踢客户端的问题。
+
+### 同时暴露的另一个问题（未修，仅记录）
+
+日志显示 `up` 与 `watch_loop` 会**并发调 `xhci_recover`**：
+
+```
+13:53:02 xhci_recover: 2 个控制器     ← up 分支
+13:53:09 watch: sta missing -> full up (含 xhci 复位)
+13:53:09 xhci_recover: 0 个控制器     ← 控制器列表被 up 的 unbind 掏空
+13:53:23 xhci_recover: done, phys=2
+13:53:29 xhci_recover: done, phys=2   ← 重复执行
+13:53:32 ap: failed phy=phy4          ← 第一次重建失败
+13:53:37 ap: up phy=phy4 ch=149       ← 第二次才成功
+```
+
+`xhci_recover` 开头 `XHCI=$(ls .../xhci-hcd.*.auto)`，如果此时另一个实例正在 unbind，`ls` 拿到空列表 → `xhci_recover: 0 个控制器` → 只 sleep 不做事，白耗 20 秒。
+
+**修法思路**：给 `xhci_recover` 加文件锁（`mkdir /var/run/xhci-recover.lock` 作为原子锁），拿不到就等或跳过。**本轮未做** —— 它超出了「setup_ap 幂等」的范围，且涉及并发控制，应当独立验证后再动。

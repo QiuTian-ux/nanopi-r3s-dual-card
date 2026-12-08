@@ -163,16 +163,24 @@ setup_ap() {
     fi
 
     # ---- 幂等检查 ----
-    # watch_loop 在 STA 崩掉时会走 full-up 路径调本函数。若 AP 本来好好的，
-    # 就不能 killall hostapd 重建——那样会把所有已连客户端踢下线。
+    # 目的：手动跑 `dual-card.sh ap` 或未来任何「只想确保 AP 在」的调用，
+    # 若 AP 本来就好好的，不要 killall hostapd 无谓中断。
+    #
+    # ⚠️ 边界（别误解）：本检查**不能**避免「STA 崩掉时 AP 客户端掉线」——
+    # watch_loop 的 full-up 路径会先调 xhci_recover，而两张卡在同一个 xhci
+    # 控制器（xhci-hcd.9.auto）的同一个 hub（2-1）下，unbind/bind 会把 AP 卡
+    # 一起重新枚举，AP 接口在调用 setup_ap 之前就已经消失了。
+    # 这是 USB 拓扑决定的，软件无解。
+    #
     # 四条同时成立才算「无需重建」：
     #   ① 按当前常量算出的期望 conf 与磁盘上的一致（cmp）
     #   ② 接口存在且 operstate=up
     #   ③ pidfile 里的 hostapd 进程还活着（kill -0）
     #   ④ 接口 MAC 与 AP_MAC 一致
     # 注意：重建路径用 cp -f 把 EXPECT 落到 HAP_CONF，保证下次 cmp 必然通过；
-    #       若两边各写一份 heredoc，一个空格差异就会导致每次都误判「变了」而反复重建。
+    #       若两边各写一份 heredoc，一个空格差异就会导致每次都误判「变了」。
     EXPECT=/tmp/hap-expected.conf
+    rm -f "$EXPECT"
     cat > "$EXPECT" <<EOF
 driver=nl80211
 hw_mode=$AP_HWMODE
@@ -190,6 +198,18 @@ ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]
 #vht_oper_chwidth=1
 #vht_oper_centr_freq_seg0_idx=155
 EOF
+
+    # EXPECT 渲染失败时绝不往下走（否则 cp 一份空/残缺 conf 出去，AP 会带着
+    # 缺 ssid 或 channel 的配置启动，hostapd 报错退出，比不重建更糟）。
+    if [ ! -s "$EXPECT" ]; then
+        log "ap: ABORT expected-conf empty (/tmp 写满?), keep existing conf untouched"
+        return 1
+    fi
+    if ! grep -q "^ssid=$HOTSPOT_SSID$" "$EXPECT" || ! grep -q "^channel=$AP_CHANNEL$" "$EXPECT"; then
+        log "ap: ABORT expected-conf malformed (ssid/channel missing), keep existing conf untouched"
+        return 1
+    fi
+
     AP_LIVE=0
     HPID=$(cat /var/run/hostapd-dual.pid 2>/dev/null)
     if iw dev "$AP_IF" info >/dev/null 2>&1 \
@@ -221,13 +241,19 @@ EOF
 
     hostapd -B -P /var/run/hostapd-dual.pid "$HAP_CONF" >/dev/null 2>&1
     sleep 4
-    if [ "$(cat /sys/class/net/$AP_IF/operstate 2>/dev/null)" = "up" ]; then
-        log "ap: up phy=$PHY ch=$AP_CHANNEL mac=$AP_MAC ssid=$HOTSPOT_SSID"
+
+    # 成功判据三条齐：接口 up + 新 pidfile 里的进程活着 + operstate=up。
+    # 只看 operstate 会把「hostapd 起来了又立刻崩、但接口残留 up」误判成成功。
+    NEWPID=$(cat /var/run/hostapd-dual.pid 2>/dev/null)
+    if [ -n "$NEWPID" ] && kill -0 "$NEWPID" 2>/dev/null \
+       && [ "$(cat /sys/class/net/$AP_IF/operstate 2>/dev/null)" = "up" ]; then
+        log "ap: up phy=$PHY ch=$AP_CHANNEL mac=$AP_MAC ssid=$HOTSPOT_SSID pid=$NEWPID"
         return 0
     fi
-    log "ap: failed phy=$PHY"
+    log "ap: failed phy=$PHY (pid=${NEWPID:-none} operstate=$(cat /sys/class/net/$AP_IF/operstate 2>/dev/null))"
     return 1
 }
+
 
 
 setup_tproxy() {
