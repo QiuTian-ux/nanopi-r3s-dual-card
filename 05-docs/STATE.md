@@ -362,3 +362,39 @@ vht_oper_centr_freq_seg0_idx=155
 VHT80 只对局域网内传文件有意义，不影响上网速度。
 
 **回滚点**：板上 `sh /root/snapshot.sh restore ht40-110mbps`
+
+---
+
+## 开机自启动验证（2026-12-08）
+
+**连续 3 次 `reboot`，每次 60-75 秒内双卡就绪。** 之前"重启后没网"的根因是
+`phy_by_substr '3-1.x'` 硬编码 —— 卡落在 USB2 半区（`2-1.x`）时找不到 phy，
+`ap: no phy found`，双卡全建不起来。
+
+**修复**：`3-1.x` → `-1.x`（同时匹配 `2-1.x` / `3-1.x`），4 处代码。
+
+**实测时间线**：
+
+```
+t+0~28s   USB 未枚举，双卡 MISSING
+t+49s     wlan_ap=up（hostapd 起来）
+t+60~75s  wwan0=up + IP 172.16.190.124 + default route
+之后       watch_loop 每 20s 巡检
+```
+
+**验证证据**（每次重启后）：
+```
+uptime 422s
+wwan0 = up    wlan_ap = up
+inet 172.16.190.124/17    default via 172.16.255.254
+ch149 40MHz
+egress 69.8.140.87
+mcu=0  reset=0
+日志头时间戳 = 本次启动时刻
+```
+
+**断电重启（换电源）**：与软重启等效 —— `up` 里的 `xhci_recover`（unbind/bind USB 控制器）
+会强制重新枚举，不需要网卡本身断电。但如果卡停在 `0e8d:2870`（ROM 阶段未初始化），
+软件复位救不回来，必须拔 hub 外接电源 10 秒。
+
+**遗留小问题**（不影响功能）：`line 386: : not found` —— 脚本末尾有 CR 残留。

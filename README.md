@@ -241,6 +241,80 @@ uci commit dhcp
 `/etc/config/dhcp` 里已经预置了 16 个 captive-portal 检测域名指向 `192.168.1.1`
 （`connectivitycheck.gstatic.com` 等），这样手机连上 AP 时**不会显示"无互联网"警告**。
 
+
+## 开机自启动（断电重启后无人值守恢复）
+
+**已验证：连续 3 次重启，每次 60-75 秒内双卡就绪、代理可用。**
+
+### 启动链
+
+```
+/etc/rc.d/S99dual-card  (软链 -> /etc/init.d/dual-card)
+        ↓
+    /etc/dual-card.sh up  >>  /var/log/dual-card.log 2>&1 &
+        ↓
+   xhci_recover（unbind/bind USB 控制器，20 秒）
+        ↓
+   setup_ap（建 wlan_ap + hostapd）
+        ↓
+   setup_sta（建 wwan0 + iw connect + DHCP）
+        ↓
+   tproxy + sing-box
+        ↓
+   watch_loop（每 20 秒巡检，异常自动重建）
+```
+
+### 实测时间线（`reboot` 后）
+
+| 时间 | 状态 |
+|---|---|
+| 0-28 秒 | USB 卡尚未枚举，双卡 MISSING |
+| ~49 秒 | `wlan_ap=up`（hostapd 已起） |
+| ~60-75 秒 | `wwan0=up` + IP `172.16.190.124` + 默认路由 |
+| 之后 | `watch_loop` 每 20 秒巡检，异常自动重建 |
+
+### 关键修复：USB 路径不能硬编码 `3-1.x`
+
+**这是"重启后起不来"的直接原因。** MT7612U 卡可能枚举在 **USB2 半区（`2-1.1` / `2-1.3`）**，
+而脚本原来硬写 `phy_by_substr '3-1.1'`，找不到就 `ap: no phy found` → 双卡全建不起来。
+
+**修法**：用 `-1.1` / `-1.3`（同时匹配 `2-1.x` 和 `3-1.x`）：
+
+```sh
+P13=$(phy_by_substr '-1.3')
+P11=$(phy_by_substr '-1.1')
+PHY=$(phy_by_substr '-1.1')
+[ -z "${PHY:-}" ] && PHY=$(phy_by_substr '-1.3')
+```
+
+### 断电重启（换电源）与软重启的区别
+
+| 场景 | USB 卡是否复位 | 应对 |
+|---|---|---|
+| `reboot`（软重启） | 板子重启，hub 独立供电时**卡不断电** | `up` 里的 `xhci_recover` 会强制重新枚举，已实测有效 |
+| 拔电源/换电源（硬断电） | 板子断电，**hub 独立供电时卡仍有电** | 同上，`xhci_recover` 处理 |
+| 拔 hub 外接电源 | 卡真正断电复位 | 最彻底，但需要人工 |
+
+**注意**：如果 hub 是独立供电的，**断板子电源不会让网卡复位**。
+卡若停在坏状态（`0e8d:2870`），需要拔 hub 电源 10 秒才能救回来。
+但 `xhci_recover` 的 unbind/bind 在软件层已经能让正常状态的卡重新枚举，实测够用。
+
+### 验证自启动
+
+```sh
+# 重启后等 90 秒，然后检查
+ssh root@192.168.1.1 '
+  cat /sys/class/net/wwan0/operstate
+  cat /sys/class/net/wlan_ap/operstate
+  ip -4 addr show wwan0 | grep inet
+  ip route | grep ^default
+  tail -20 /var/log/dual-card.log
+'
+```
+
+正常应看到：两个 `up`、`inet 172.16.190.124`、`default via 172.16.255.254`、
+日志时间戳是本次启动的。
+
 ## 网速实测（供参考，标明口径）
 
 | 场景 | 结果 |
