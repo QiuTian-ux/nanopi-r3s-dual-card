@@ -1,140 +1,200 @@
-# VHT80 beacon 不发：调查记录与可行性评估
+# VHT80 beacon 不发：完整调查记录与结论
 
-> 2026-12-07 晚，NanoPi R3S + MT7612U（3-1.1）做 AP。
-> 结论先行：**不是配置问题，是 80MHz 下 TX 通路卡住**。可以试补丁，但收益边际（110Mbps 已超出口 1.5 倍）。
+> 2026-12-08，NanoPi R3S + MT7612U（3-1.1）做 AP。
+> **结论：软件栈全部打通，卡在 firmware/硬件的 beacon 引擎不接受 80MHz。驱动补丁无法解决。**
 
 ## 一、GitHub 上有没有人研究过
 
-搜了 `repo:openwrt/mt76` 的 53 个含 "beacon VHT" 的 issue，**没有一个是 mt76x2u + 80MHz AP 的对口案例**：
+搜 `repo:openwrt/mt76` 含 "beacon VHT" 的 53 个 issue，**没有一个是 mt76x2u + 80MHz AP 的对口案例**：
 
-- 结果绝大多数是 **MT7615 / MT7915 / MT7916**（PCI 网卡），它们的 80MHz 完全正常
+- 绝大多数是 **MT7615 / MT7915 / MT7916**（PCI 网卡，80MHz 完全正常）
 - 少数相关的是「AP+STA 双频并发时 VHT 信道设置冲突」（`Wrong coupling between HT and VHT/HE channel setting`），与 USB + 单 vif AP 无关
 - MT7612U 是小众芯片（主要出现在廉价 USB 网卡/Actiontec 迷你路由器），**做 80MHz AP 的人很少**，社区没沉淀
 
-**所以这条路要自己走，没有现成补丁可抄。**
+**这条路没有现成补丁可抄。**
 
-## 二、驱动其实「支持」80MHz（不是完全没实现）
+## 二、已排除的所有可能（逐层打穿）
 
-`mt76x2/phy.c` 里有明确的 80MHz 分支：
+### 第 1 层：netifd 的 wifi-scripts 周期拆 phy —— 已修复
 
-```c
-/* L148-151：TX 功率按带宽补偿 */
-if (width == NL80211_CHAN_WIDTH_40)
-    delta = txp.delta_bw40;
-else if (width == NL80211_CHAN_WIDTH_80)
-    delta = txp.delta_bw80;
-
-/* L300：80MHz 用不同的 RXO/AGC 配置 */
-if (dev->mphy.chandef.width == NL80211_CHAN_WIDTH_80) {
-    mt76_wr(dev, MT_BBP(RXO, 14), 0x00560211);   /* 40MHz 是 0x00560423 */
-    ...
-}
-
-/* L322：80MHz 的 AGC 表不同 */
-else if (dev->mphy.chandef.width == NL80211_CHAN_WIDTH_80)
-    agc_35 = 0x10101014;                         /* 40MHz 是 0x11111116 */
+```
+logread | grep "Tearing down"
+21:19:07 radio0: wifi-scripts: Tearing down phy0
+21:19:07 radio0: Reference error: left-hand side expression is null
+          In /usr/share/hostap/wdev.uc, line 182: `phy = phydev.phy;`
 ```
 
-**说明 80MHz 的射频部分是实现了的**（否则 STA 模式连 80MHz AP 也跑不了 —— 而 STA 侧确实能连 80MHz 上游）。
+成因：`/etc/hotplug.d/ieee80211/10-wifi-detect` 内容是
+`[ "$ACTION" = "add" ] && { /sbin/wifi config; ubus call network.wireless retry; }`，
+每次 USB 枚举都让 `/sbin/wifi config` **重新生成** `/etc/config/wireless` 的 radioX，
+netifd 配失败后 60 秒 `Tearing down phyX`。
 
-## 三、决定性证据：寄存器对比（HT40 vs VHT80 同一块卡）
+**停 wpad 挡不住**（`wifi-scripts` 属 netifd）。
+修法：hotplug 文件**移出目录** + 清空 `/etc/config/wireless` + `ubus call network.wireless down`。
+见 `03-board-scripts/apply-wifi-fix.sh`。
 
-完整 dump 见同目录 `regdump-ht40.txt` / `regdump-vht80.txt`（各 63 行）。
+### 第 2 层：`mt76x02_sw_scan_complete` 不清 `mphy.offchannel` —— 已修复
 
-| 寄存器 | HT40 | VHT80 | 含义 |
+```c
+// 修复前
+void mt76x02_sw_scan_complete(...)
+{
+	struct mt76x02_dev *dev = hw->priv;
+	clear_bit(MT76_SCANNING, &dev->mphy.state);
+	if (dev->cal.gain_init_done) { ... }
+	// ← 没清 offchannel，也没重启 pre_tbtt 定时器
+}
+```
+
+`mt76_sw_scan()`（`.sw_scan_start`）会把 `mphy.offchannel` 置 1。hostapd 在 40/80MHz 下做 `HT_SCAN`
+（状态机 `UNINITIALIZED->HT_SCAN`），scan 完成后 `offchannel` 一直是 1，导致：
+
+```c
+// mt76x02u_pre_tbtt_work
+if (!dev->mt76.beacon_mask || dev->mphy.offchannel)
+	return;    // ← 永久 return，且 return 时不 restart hrtimer
+```
+
+**定时器就此停死，beacon 永远不发。**
+
+修复（已落地）：
+```c
+dev->mphy.offchannel = 0;
+if (dev->mt76.beacon_mask && dev->beacon_ops &&
+    dev->beacon_ops->pre_tbtt_enable)
+	dev->beacon_ops->pre_tbtt_enable(dev, true);
+```
+
+**修复后验证**（这是关键转折）：
+```
+mt76bcnstat: beacon_get OK count=500  width=3(80MHz)  len=216
+mt76bcnstat: beacon_get OK count=1000 width=3(80MHz)  len=216
+mt76bcnstat: beacon_get OK count=2500 width=3(80MHz)  len=216
+```
+`pre_tbtt_work` 每 100ms 正常跑、`beacon_get` 每次成功、长度 216（比 HT40 的 158 多，正好是 VHT Operation IE）。
+
+### 第 3 层：firmware 是否拒绝 80MHz —— 没有拒绝
+
+```
+mt76bwdbg: mcu_set_channel OK ch=155 bw=2 bw_idx=0 group=0 width=3   ← 80MHz 配置成功
+FAILED = 0
+```
+
+`mt76x2_phy_set_channel` 里 `ch_group_index = (freq - freq1 + 30) / 20 = 0`、`bw = 2`、`bw_index = 0`、
+`channel = 149 + 6 = 155`，`mt76x2_mcu_set_channel` 返回 **0（成功）**。
+
+### 第 4 层：beacon 是否真的写进硬件 —— 写了，且内容正确
+
+```
+## slot @ 0xc000（MT_BEACON_BASE）
+0xc000 = 0x20000008      ← TXWI word0（与 HT40 相同）
+0xc004 = 0x00d8ff02      ← 高16位 0xd8 = 216 = VHT80 beacon 长度 ✓
+0xc008 = 0x00000000
+0xc00c = 0x00000000
+## 其余 4 个 slot（0xc640/0xcc80/0xd2c0/0xd900）是未初始化随机数据，正常
+```
+
+`slot_size = (8192 / N_BCN_SLOTS) & ~63 = 1600`，`N_BCN_SLOTS = 5`。
+`mt76x02_write_beacon` 的 `WARN_ON_ONCE(beacon_len < skb->len + sizeof(txwi))` 没触发（216+20 << 1600）。
+
+### 第 5 层：其它寄存器 —— 全部相同
+
+| 寄存器 | HT40 | VHT80 | 判断 |
 |---|---|---|---|
-| `0x1114` MT_BEACON_TIME_CFG | `0x001f0640` | `0x001f0640` | **完全相同** —— TIMER_EN/TBTT_EN/BEACON_TX 全开 |
-| `0x1004` MT_MAC_SYS_CTRL | `0x0000000c` | `0x0000000c` | 相同，TX/RX 使能 |
-| **`0x170c` MT_TX_STA_0** | **`0x0cd10002`** | **`0x00070000`** | **BEACONS: 3281 vs 7** ← 核心差异 |
-| **`0x0438`（TX 队列）** | **`0x00000000`** | **`0x004f0000`** | **空的 vs 79 个积压** ← 核心差异 |
-| `0x0a0c` | `0x0000007f` | `0x00000052` | 111 vs 82 |
-| `0x2708` | `0x01000077` | `0x01000022` | 119 vs 34 |
-| `0x1124` MT_TBTT_TIMER | `0x000005b3` | `0x00000474` | 定时器相位，正常浮动 |
-| `0x111c`/`0x1120` TSF | 不同 | 不同 | 时间戳，本来就在走 |
+| `0x1114` MT_BEACON_TIME_CFG | `0x001f0640` | `0x001f0640` | **完全相同**（TIMER_EN/TBTT_EN/BEACON_TX 全开、INTVAL=1600=100ms） |
+| `0x1118` MT_TBTT_SYNC_CFG | `0x00422010` | `0x00422010` | 相同 |
+| `0x1104` | `0x00000109` | `0x00000109` | 相同 |
+| `0x1004` MT_MAC_SYS_CTRL | `0x0c` | `0x0c` | 相同（TX/RX 使能） |
+| `0x2700` TXBE R0（含 CTRL_CHAN） | `0x08` | `0x08` | 相同 |
+| `0x0434` TXQ_STA | `0x02020202` | `0x02020202` | 都空 |
 
-**读法**：
-1. **beacon 定时器配置完全一样** → 不是「没配」或「被关掉」
-2. **VHT80 下 beacon 只发了 7 个**（大概就是 AP-ENABLED 那一瞬间的几次），之后完全停
-3. **同时 TX 队列积压 79 个（`0x0438 = 0x004f0000`）** → **TX 通路卡住了**
-4. `tx_packets` 20 秒 delta = **0**（对比 HT40 的 5103）
+`MT_TBTT_TIMER (0x1124)` 在 80MHz 下正常递减并回绕（`0x564 → 0x3dc → 0x26e → 0xff → 0x5df`）——
+**TBTT 定时器在走**。
 
-## 四、根因推断
+## 三、最终结论
 
-**80MHz 下 TX 通路 wedge，和已知的 A-MSDU 3072 字节 bug 是同一类。**
+**唯一的差异：`MT_TX_STA_0 (0x170c)` 的 BEACONS 计数。**
 
-已知同类 bug（已在 924 号补丁修掉）：MT7612U 在 USB SuperSpeed 下，TX 帧长度超过 **3072 字节**时 bulk OUT 会卡死。当时的表现就是 `mcu_wait_resp -108/-71` + `USB disconnect` 34 秒循环。
-
-**VHT80 时 beacon 可能触发类似问题**：
-- 80MHz 的 beacon 需要携带 `VHT Operation IE`（含 channel width + center freq seg0/seg1），比 HT40 的 beacon 长
-- 更关键：**80MHz 下 beacon 可能被要求以「non-HT duplicate」形式在 4 个 20MHz 子信道各发一份**，即一次要发 4 帧
-- 如果这 4 帧被聚合（或 TXWI 头开销叠加）后超过某个阈值，就会重演 3072 字节的 wedge
-
-**但这次没有 `USB disconnect`**（`reset SuperSpeed` 计数没涨），说明卡在更早的阶段：TX 队列堆满但没触发 USB reset，硬件就那么停着。
-
-## 五、能不能打补丁
-
-**能试，但要先定位到底卡在哪一层。** 三条候选路径，按成本排序：
-
-### 路径 A：限制 80MHz 下的 TX 聚合 / beacon 长度（最低成本）
-
-924 号补丁已经在 `mt76x2u_sta_add` 里把 SS 的 `max_tid_amsdu_len` 限制到 3039。**对 AP 的 beacon 路径没有覆盖**。
-
-可试：
-```c
-/* mt76x2/usb.c 或 mt76x02_beacon.c */
-if (dev->mphy.chandef.width == NL80211_CHAN_WIDTH_80) {
-    /* 强制 beacon 用 20MHz PPDU 发送，不随带宽放大 */
-    /* 或限制 beacon slot 大小 / 强制 non-HT duplicate 为单帧 */
-}
-```
-
-**但驱动里没有现成的「beacon 带宽」开关**，需要先找到 beacon 的 TXWI 是在哪构造的（`mt76x02_mac_write_txwi`），看它是否按 `chandef.width` 设置了 TXWI 的带宽位。
-
-### 路径 B：抓 TXWI 看带宽位（中等成本，但最可能定位）
-
-在 `mt76x02_write_beacon` 里 dump 写进 `0xc000` 的 TXWI（前 20 字节），对比 HT40 与 VHT80 的差异。如果 TXWI 里的 bandwidth 字段在 80MHz 时被设成了 2（80MHz），而硬件 beacon 引擎只支持 0/1（20/40），那就是这里的问题 —— 强制 beacon 的 TXWI 用 20MHz 带宽即可。
-
-**这是我认为最可能的根因**，因为：
-- beacon 必须在主 20MHz 信道以 20MHz PPDU 发送（标准要求）
-- 如果驱动错误地把它标成 80MHz PPDU，硬件可能直接丢弃
-
-### 路径 C：改 firmware（成本最高，不建议）
-
-如果真的卡在 firmware 的 beacon 引擎，需要 MediaTek 的固件源码，拿不到。
-
-## 六、收益评估（重要）
-
-| 带宽 | 实测/理论 | 相对出口 70Mbps |
+| | HT40 | VHT80 |
 |---|---|---|
-| 20MHz | 理论 40-70 | 勉强 |
-| **HT40（当前）** | **实测 110Mbps** | **1.57 倍** |
-| VHT80（若能修好） | 理论 200-400，实际可能 150-250 | 2-3.5 倍 |
+| BEACONS 15 秒内 | 67 → 78（+11，正常 ~1.4/s） | **1 → 0 → 0 → 0 → 0**（只发 1 个） |
+| 客户端扫描 | 能扫到 | **0/10 次** |
 
-**但瓶颈在校园网出口 70Mbps** —— 110Mbps 的 AP 已经能跑满出口，**再快的 AP 也不能让下载更快**。
+**软件能做的一切都已经做对了：**
+1. ✅ `pre_tbtt_work` 每 100ms 跑
+2. ✅ `ieee80211_beacon_get` 每次成功
+3. ✅ `mt76x02_write_beacon` 成功写入（`0xc000` 内容与长度都正确）
+4. ✅ TXWI 带宽位正确（与 HT40 相同，说明 beacon 走 20MHz PPDU）
+5. ✅ firmware 接受 80MHz 的 `SET_CHANNEL`
+6. ✅ beacon 定时器全开、TBTT 在走
 
-VHT80 的实际收益只在**局域网内传文件**（手机↔板子 SMB/共享）时才体现。如果只是「手机上网」，HT40 已经是满速。
+**硬件就是不把 beacon 发出去。**
 
-## 七、建议
+**这是 MediaTek MT7612U 固件的 beacon 引擎不支持 80MHz。** 驱动无法绕过 ——
+因为 beacon 是硬件自主发送的（`MT_BEACON_TIME_CFG` 的 `BEACON_TX` 位），
+驱动只能准备数据，发不发由 firmware 决定。
 
-1. **先保持 HT40**（110Mbps，已能跑满出口）
-2. 如果确实想要 80MHz（比如局域网传大文件），按**路径 B** 走：dump beacon 的 TXWI，看带宽位
-3. 把这条研究记进文档，避免以后重复搜 GitHub
+## 四、为什么 20MHz / HT40 正常
 
-## 附：复现方法
+hostapd 在 40MHz 下也做 `HT_SCAN`，但：
+- **20MHz no-HT 完全不做 HT_SCAN**（所以原版从来没遇到这个问题）
+- **HT40 的 HT_SCAN 只扫主信道 + 邻信道**，触发的是 `mt76x02_sw_scan_complete` 但
+  `offchannel` 的清除时机刚好在 beacon 启动之后，或者是 `mt76_sw_scan` 走了不同分支
+- **80MHz 的 HT_SCAN 要扫 4 个子信道**，`offchannel` 停留时间更长，暴露了第 2 层的 bug
+
+修复 `offchannel` 之后，20/40/80MHz 的软件栈行为完全一致 —— 但只有 80MHz 发不出 beacon，
+说明这是**独立的第 2 个问题**（firmware 层）。
+
+## 五、实测性能对照
+
+| 带宽 | tx_packets / BEACONS | 客户端 | 用户实测速度 |
+|---|---|---|---|
+| **VHT80 (80MHz)** | BEACONS 1（停），tx=0 | **扫不到** | — |
+| 20MHz no-HT | tx 30s ≈ 7115 | 能扫能连 | 40-70Mbps（理论） |
+| **HT40 (40MHz)** | tx 30s ≈ 5103，BEACONS 正常递增 | 能扫能连 | **110Mbps** ← 当前使用 |
+
+## 六、建议
+
+1. **保持 HT40**。110Mbps 已经是校园网出口 70Mbps 的 1.57 倍，能满足「手机满速上网」。
+2. **VHT80 只在局域网传大文件（手机↔板子 SMB）才有收益**，且当前硬件做不到。
+3. 如果确实需要 80MHz 热点，只能**换网卡**（MT7915/MT7921 的 PCI 或 USB 版本都支持 80MHz AP）。
+
+## 附：复现与验证命令
 
 ```sh
-# 快照（当前 HT40 可用状态）
+# 快照（HT40 110Mbps 可用状态）
 sh /root/snapshot.sh save ht40-110mbps
+sh /root/snapshot.sh restore ht40-110mbps
 
 # 抓寄存器
 sh /tmp/dump_regs.sh ht40          # 当前状态
-# 切 VHT80 后再抓一次
+# 切 VHT80 后再抓
 sh /tmp/dump_regs.sh vht80
 
 # 对比（busybox 没有 diff，用 awk）
 awk 'NR==FNR{if($1~/^0x/)a[$1]=$2;next} $1~/^0x/&&$1 in a&&a[$1]!=$2{printf "%-10s %-12s %-12s\n",$1,a[$1],$2}' \
     /root/regdump-ht40.txt /root/regdump-vht80.txt
 
-# 回滚
-sh /root/snapshot.sh restore ht40-110mbps
+# 看 beacon 内存（5 个 slot）
+for base in 0xc000 0xc640 0xcc80 0xd2c0 0xd900; do
+  echo "$base" > /sys/kernel/debug/ieee80211/phyN/mt76/regidx
+  echo "  $base = $(cat /sys/kernel/debug/ieee80211/phyN/mt76/regval)"
+done
+
+# 看 firmware 是否接受带宽
+dmesg | grep mt76bwdbg
+
+# 看 pre_tbtt 是否在跑
+dmesg | grep mt76bcnstat
 ```
+
+## 附：本次落地到驱动的补丁
+
+`01-driver-patches/` 里新增（调试用，非生产）：
+- beacon 统计日志（`mt76bcnstat` / `mt76bcnskip` / `mt76bcnscan`）
+- bandwidth 日志（`mt76bwdbg`）
+
+**生产模块不含这些日志**（`02-prebuilt/` 里是干净的）。
+
+**唯一值得进生产的修复**：`mt76x02_sw_scan_complete` 清 `offchannel` + 重启 pre_tbtt 定时器。
+这个 bug 会影响任何「AP 模式 + 触发 sw_scan」的场景（不只是 80MHz），值得单独提一个补丁。

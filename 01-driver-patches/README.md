@@ -230,3 +230,78 @@ mt76dbg: wait i=1 seq=7 ret=-71 len=0
 # 验证单个 ko
 python3 ../04-host-tools/verify-modules.py <path-to-ko>
 ```
+
+---
+
+## 930 · 扫描结束后清 offchannel（**这个必须打**）
+
+> 文件：`930-offchannel-on-scan-done.patch`
+>
+> 修的是一个真实 bug：`mt76x02_sw_scan_complete()` 不清 `mphy.offchannel`。
+
+### 问题
+
+```c
+// 修复前
+void mt76x02_sw_scan_complete(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+{
+        struct mt76x02_dev *dev = hw->priv;
+        clear_bit(MT76_SCANNING, &dev->mphy.state);
+        if (dev->cal.gain_init_done) { ... }
+        // ← 没清 offchannel，也没重启 pre_tbtt 定时器
+}
+```
+
+`mt76_sw_scan()`（`.sw_scan_start`）会把 `mphy.offchannel` 置 1。scan 结束后没人清它，
+于是 `mt76x02u_pre_tbtt_work()` 的入口检查永久返回：
+
+```c
+if (!dev->mt76.beacon_mask || dev->mphy.offchannel)
+        return;        // ← 直接 return，而且不 restart hrtimer
+```
+
+**定时器就此停死，beacon 永远不发。**
+
+### 什么时候会中招
+
+**任何「AP 模式 + 触发 sw_scan」的场景**。最典型的是 hostapd 在 **40/80MHz** 下做的 `HT_SCAN`
+（状态机 `UNINITIALIZED->HT_SCAN`）：
+
+- **20MHz no-HT**：anecdotal 不触发 HT_SCAN，所以永远不会遇到
+- **HT40**：会触发，但 `offchannel` 的清除时机刚好在 beacon 启动之后，多数情况能侥幸绕过
+- **VHT80**：HT_SCAN 要扫 4 个子信道，`offchannel` 停留更久，**必然中招**
+
+### 症状
+
+AP 是 `AP-ENABLED`、`MT_BEACON_TIME_CFG (0x1114)` 完全正确（`0x001f0640`）、
+`MT_MAC_ADDR` 正确、`iw dev` 显示 ssid/channel/width 都对 —— **但客户端扫不到，`MT_TX_STA_0 (0x170c)`
+的 BEACONS 计数停在个位数。**
+
+### 修复
+
+```c
+dev->mphy.offchannel = 0;
+
+/* Restart the pre-TBTT timer if a beacon is still active. */
+if (dev->dev && dev->mt76.beacon_mask && dev->beacon_ops &&
+    dev->beacon_ops->pre_tbtt_enable)
+        dev->beacon_ops->pre_tbtt_enable(dev, true);
+```
+
+### 效果
+
+修完之后 **VHT80 下 `pre_tbtt_work` 恢复运行、`beacon_get` 每次成功**：
+
+```
+mt76bcnstat: beacon_get OK count=500  width=3(80MHz)  len=216
+mt76bcnstat: beacon_get OK count=1000 width=3(80MHz)  len=216
+```
+
+**但 VHT80 的 beacon 仍然发不出去** —— 那是第二个、独立的问题（firmware 层的 beacon 引擎
+不支持 80MHz），见 `05-docs/research/VHT80-INVESTIGATION.md`。
+
+**这个补丁本身是正确且有价值的**（它修的是一个真实的驱动 bug），只是它不足以让 VHT80 工作。
+
+### 与其它补丁的关系
+
+与 922 改同一个文件（`mt76x02_util.c`）但不同函数，**组合应用无冲突**（已在纯净源码上实测）。
