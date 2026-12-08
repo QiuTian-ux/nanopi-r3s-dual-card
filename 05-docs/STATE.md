@@ -667,16 +667,28 @@ phy14 phy15      proxy egress 69.8.140.87
 watch_loop PID 24740     锁无残留
 ```
 
-### 仍未解决（诚实标注）
+### 曾经的误判：以为 full-up 里 setup_ap 会失败（已证伪）
 
-**`xhci_recover` 之后 phy 编号会变（phy2 → phy8 → phy14），接口必须重建，
-但 `watch_loop` 的 full-up 分支里 `setup_ap`/`setup_sta` 在 phy 刚枚举完时偶尔失败。**
+我一度写下"`xhci_recover` 之后 `setup_ap`/`setup_sta` 在 phy 刚枚举完时偶尔失败"，**这个结论是错的，原因是查日志太早**。
 
-实测证据：14:09:46 三次 recover 全部完成后，日志里**没有** `ap: up`；
-直到我手动单独跑 `dual-card.sh ap` / `sta` 才成功（14:09:54 `ap: up phy=phy14 pid=24619`）。
+当时的"证据"是：14:09:46 三次 recover 全部完成后日志里没有 `ap: up`。但完整日志显示：
 
-原因未查明。可疑方向：
-- `setup_ap` 里 `phy_by_substr '-1.1'` 在新 phy 刚出现时可能匹配到旧缓存/临时目录
-- `setup_ap` 内 `sleep 4` 后查 operstate，phy 刚就绪时 hostapd 可能还没 AP-ENABLED
+```
+14:09:46  xhci_recover: done, phys=2 (waited 6s)      ← full-up 里的 recover 完成
+14:09:54  ap: up phy=phy14 ... pid=24619              ← 8 秒后 setup_ap 成功
+14:10:23  sta: connected phy=phy15 ip=172.16.190.124  ← 37 秒后 setup_sta 成功
+```
 
-**这不是本轮引入的**（改之前也存在，只是被并发问题掩盖），但值得后续单独排查。
+原因是 full-up 的调用顺序本身就有延迟：`xhci_recover` → `sleep 2` → `setup_ap`（内部 `sleep 4`）→ `setup_sta`（`iw connect` + `udhcpc` 约 25-30 秒）。**整个过程要 30-40 秒才打完所有日志**，在 recover 刚结束时 tail 当然看不到。
+
+**受控验证（删除 wwan0 让 watch_loop 自己恢复，全程不手动干预）**：
+```
+14:13:59  watch: sta missing (fail#0) -> full up (含 xhci 复位)
+14:13:59  xhci_recover: 2 个控制器 (phy before=2)
+14:14:13  xhci_recover: done, phys=2 (waited 6s)
+14:14:22  ap: up phy=phy16 ch=149 ... pid=27998
+14:14:39  sta: connected phy=phy17 ... ip=172.16.190.124
+```
+**50 秒内全自动恢复**（其中 20 秒是 watch_loop 巡检周期），watch_loop 的 PID 全程未变（24740）—— 它自己跑完 full-up 又回到循环。
+
+**教训**：判断"某条自动化链是否成功"时，等待窗口必须覆盖整条链的最长耗时，不能只看第一个阶段完成。这条链的实测耗时是 **50 秒**（20 秒巡检 + 14 秒 recover + 9 秒 ap + 17 秒 sta）。
