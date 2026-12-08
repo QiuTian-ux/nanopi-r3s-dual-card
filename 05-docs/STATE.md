@@ -538,3 +538,145 @@ setup_sta
 `xhci_recover` 开头 `XHCI=$(ls .../xhci-hcd.*.auto)`，如果此时另一个实例正在 unbind，`ls` 拿到空列表 → `xhci_recover: 0 个控制器` → 只 sleep 不做事，白耗 20 秒。
 
 **修法思路**：给 `xhci_recover` 加文件锁（`mkdir /var/run/xhci-recover.lock` 作为原子锁），拿不到就等或跳过。**本轮未做** —— 它超出了「setup_ap 幂等」的范围，且涉及并发控制，应当独立验证后再动。
+
+---
+
+## xhci_recover 并发锁 / phy 轮询 / watch_loop IP 检查（2026-12-08）
+
+这轮一次改了三处 + 修了一个类库级 bug。按「问题 → 证据 → 修法 → 验证」记。
+
+### 1. xhci_recover 的并发打架（加 mkdir 原子锁）
+
+**证据**（改之前的原始日志）：
+```
+13:53:02 xhci_recover: 2 个控制器     ← up 分支
+13:53:09 watch: sta missing -> full up (含 xhci 复位)
+13:53:09 xhci_recover: 0 个控制器     ← 控制器列表被前一个实例的 unbind 掏空
+13:53:23 xhci_recover: done, phys=2
+13:53:29 xhci_recover: done, phys=2   ← 重复执行
+13:53:32 ap: failed phy=phy4          ← 第一次重建失败
+```
+
+`xhci_recover` 开头 `ls /sys/bus/platform/drivers/xhci-hcd/ | grep xhci-hcd\..*\.auto`。
+若另一个实例正在 unbind，`ls` 拿到空列表 → 「0 个控制器」→ 只 sleep 不做事、白耗 20 秒；
+随后两次 bind 交错还会让 `setup_ap` 第一次失败。
+
+**修法**：`mkdir /var/run/xhci-recover.lock` 做原子锁（实测并发 mkdir 只有一个成功）。
+- 等待上限 30 秒（一次完整执行约 20 秒，留 10 秒余量），超时记 `SKIP` 并返回 1
+- stale 锁：目录 mtime 超 90 秒视为异常遗留，`rm -rf` 强制清掉
+- `trap '...' EXIT INT TERM HUP` 保证任何退出路径都释放
+- 拿锁后控制器列表仍为空时**重试 5 次 × 2 秒**再 ABORT（原来是立即放弃）
+
+### 2. 固定 `sleep 12` 不够（改成 phy 轮询）
+
+**证据**：加了锁之后仍然出现 `xhci_recover: done, phys=0` —— bind 之后 12 秒 phy 还没枚举完，
+锁就被释放了，下一个实例在中间态里看到空控制器而 ABORT。
+
+**修法**：bind 后轮询，等到 `phy 数 >= 调用前的数量（至少 1）` 为止，上限 40 秒：
+
+```sh
+_want=$_phy_before
+[ "$_want" -lt 1 ] && _want=1
+_wait=0
+while [ "$_wait" -lt 40 ]; do
+    _now_phy=$(ls /sys/class/ieee80211/ 2>/dev/null | wc -l)
+    [ "$_now_phy" -ge "$_want" ] && break
+    sleep 2
+    _wait=$((_wait + 2))
+done
+log "xhci_recover: done, phys=$_phy_after (waited ${_wait}s)"
+```
+
+实测 `waited 6s` —— 比固定 12 秒更快返回，且不会在 phy 未就绪时释放锁。
+
+### 3. watch_loop 不检查 IP（已连接但 DHCP 失败被当成正常）
+
+**证据**：实测出现过 `wwan0 operstate=up` + `iw link` 显示 `Connected to ...`
+但 `ip -4 addr show wwan0` **无 IP**。旧逻辑走 else 分支直接 `FAIL_STA=0` 当一切正常，
+板子看着 online 实际完全不能上网（`dial tcp ...: no route to internet`）。
+
+**修法**：else 分支加 IP 检查，无 IP 时只续租 DHCP（不重建接口，避免连带影响 AP）：
+
+```sh
+else
+    _sta_ip=$(ip -4 addr show "$STA_IF" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p')
+    if [ -z "$_sta_ip" ]; then
+        if [ "$FAIL_STA" -lt 3 ]; then
+            log "watch: sta connected but NO IP -> renew dhcp (fail#$FAIL_STA)"
+            FAIL_STA=$((FAIL_STA + 1))
+            udhcpc -i "$STA_IF" -t 8 -T 3 -q -n >/dev/null 2>&1
+            log "watch: after renew, ip=$(...)"
+        else
+            log "watch: sta no-ip persists (fail#$FAIL_STA), raising COOL"
+            FAIL_STA=$((FAIL_STA + 1))
+            COOL=120
+        fi
+    else
+        FAIL_STA=0
+    fi
+fi
+```
+
+### 4. `watch` 子命令的 pgrep 自匹配（类库级 bug）
+
+**这是本轮最隐蔽的一个。** 原代码：
+
+```sh
+watch)  pgrep -f 'dual-card.sh watch' >/dev/null 2>&1 && { echo "watch already running pid=..."; exit 0; }
+```
+
+执行 `sh /etc/dual-card.sh watch` 时，**这个进程自己的命令行就包含 `dual-card.sh watch`**，
+`pgrep -f` 永久匹配到它自己 → 永远输出 `watch already running` → **watch_loop 永远起不来**。
+
+实测取证：
+```
+$ pgrep -f "dual-card.sh watch"
+15905  / [cmdline] ash -c echo "========== 确认自匹配假设 =========="...
+```
+
+（返回的是执行 pgrep 的那个 shell 自己。）
+
+**修法**：模式改成 `'dual-card.sh watch_loop'`。`watch` 子命令自身的命令行是 `... watch`，
+不含 `_loop`，因此不再自匹配；而真正的 `watch_loop` 进程命令行含 `_loop`，能正常命中。
+
+修完实测：`starting watch loop` + `watch pid=24740`，进程真的起来了。
+
+**这条与 2026-11-29 记的「`ps w | grep -q '<完整命令行>'` 永久自匹配」是同一类错误的不同变体**
+（那次是 `ps|grep`，这次是 `pgrep -f`）。凡是拿「完整命令行」做匹配，都要检查匹配模式是否
+会被调用者自己的命令行命中。
+
+### 验证结果
+
+**并发锁 + phy 轮询**（同时起 2 个 `recover`，watch_loop 也在跑）：
+```
+14:09:01 xhci_recover: 2 个控制器 (phy before=2)   ← A 拿锁
+14:09:16 xhci_recover: done, phys=2 (waited 6s)    ← A 完成
+14:09:17 xhci_recover: acquired lock after 16s     ← B 等到锁
+14:09:17 xhci_recover: 2 个控制器 (phy before=2)   ← B 看到 2 个（不再 ABORT）
+14:09:31 xhci_recover: done, phys=2 (waited 6s)    ← B 完成
+14:09:31 xhci_recover: acquired lock after 18s     ← C（watch_loop full-up）
+14:09:46 xhci_recover: done, phys=2 (waited 6s)    ← C 完成
+```
+**三次全部串行、零 `0 个控制器`、零 ABORT、每次 phys=2。**
+
+**最终状态**：
+```
+wwan0 / wlan_ap / br-lan 全 up
+STA 172.16.190.124（SXIT_Teacher, 5220, -51dBm）
+phy14 phy15      proxy egress 69.8.140.87
+watch_loop PID 24740     锁无残留
+```
+
+### 仍未解决（诚实标注）
+
+**`xhci_recover` 之后 phy 编号会变（phy2 → phy8 → phy14），接口必须重建，
+但 `watch_loop` 的 full-up 分支里 `setup_ap`/`setup_sta` 在 phy 刚枚举完时偶尔失败。**
+
+实测证据：14:09:46 三次 recover 全部完成后，日志里**没有** `ap: up`；
+直到我手动单独跑 `dual-card.sh ap` / `sta` 才成功（14:09:54 `ap: up phy=phy14 pid=24619`）。
+
+原因未查明。可疑方向：
+- `setup_ap` 里 `phy_by_substr '-1.1'` 在新 phy 刚出现时可能匹配到旧缓存/临时目录
+- `setup_ap` 内 `sleep 4` 后查 operstate，phy 刚就绪时 hostapd 可能还没 AP-ENABLED
+
+**这不是本轮引入的**（改之前也存在，只是被并发问题掩盖），但值得后续单独排查。

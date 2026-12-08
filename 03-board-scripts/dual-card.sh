@@ -62,8 +62,55 @@ stop_wifi_scripts() {
 # （authorized 0/1、unbind/bind 单设备、USBDEVFS_RESET 全都无效；
 #   hub 有外接供电，断板子电也无效）。
 xhci_recover() {
-    XHCI=$(ls /sys/bus/platform/drivers/xhci-hcd/ 2>/dev/null | grep -E '^xhci-hcd\.[0-9]+\.auto$' | tr '\n' ' ')
-    log "xhci_recover: $(echo $XHCI | wc -w) 个控制器"
+    # ---- 并发锁 ----
+    # 为何需要：`up` / `watch_loop` / 手动 `recover` 会并发调本函数。先到的实例 unbind
+    # 之后，后到的实例 `ls .../xhci-hcd.*.auto` 会拿到空列表（实测 "0 个控制器"），
+    # 于是只 sleep 不做事、白耗 20 秒；两次 bind 交错还会让随后的 setup_ap 第一次失败。
+    #
+    # mkdir 做原子锁（实测并发 mkdir 只有一个成功）。等待上限 30 秒。
+    # stale 锁：目录 mtime 超 90 秒视为异常遗留，强制清掉。
+    _XHCI_LOCK=/var/run/xhci-recover.lock
+    _xhci_waited=0
+    while ! mkdir "$_XHCI_LOCK" 2>/dev/null; do
+        if [ -d "$_XHCI_LOCK" ]; then
+            _lm=$(date -r "$_XHCI_LOCK" +%s 2>/dev/null)
+            _now=$(date +%s)
+            if [ -n "$_lm" ] && [ $((_now - _lm)) -gt 90 ]; then
+                log "xhci_recover: stale lock $((_now - _lm))s, removing"
+                rm -rf "$_XHCI_LOCK"
+                continue
+            fi
+        fi
+        if [ "$_xhci_waited" -ge 30 ]; then
+            log "xhci_recover: lock held >${_xhci_waited}s, SKIP (另一次复位仍在进行)"
+            return 1
+        fi
+        sleep 2
+        _xhci_waited=$((_xhci_waited + 2))
+    done
+    trap 'rm -rf /var/run/xhci-recover.lock' EXIT INT TERM HUP
+    [ "$_xhci_waited" -gt 0 ] && log "xhci_recover: acquired lock after ${_xhci_waited}s"
+
+    # 拿锁后控制器列表仍可能短暂为空（上一个实例的 bind 刚提交、目录正在重建）。
+    # 实测直接 ABORT 会漏掉本该能救回来的情况，改成重试 5 次 × 2 秒。
+    _retry=0
+    XHCI=""
+    while [ "$_retry" -lt 5 ]; do
+        XHCI=$(ls /sys/bus/platform/drivers/xhci-hcd/ 2>/dev/null | grep -E '^xhci-hcd\.[0-9]+\.auto$' | tr '\n' ' ')
+        [ -n "$XHCI" ] && break
+        _retry=$((_retry + 1))
+        sleep 2
+    done
+    _n=$(echo $XHCI | wc -w)
+    if [ "$_n" -eq 0 ]; then
+        log "xhci_recover: ABORT no controllers after 5 retries (xhci-hcd 驱动异常？)"
+        rm -rf "$_XHCI_LOCK"
+        trap - EXIT INT TERM HUP
+        return 1
+    fi
+
+    _phy_before=$(ls /sys/class/ieee80211/ 2>/dev/null | wc -l)
+    log "xhci_recover: $_n 个控制器 (phy before=$_phy_before)"
     for x in $XHCI; do
         echo "$x" > /sys/bus/platform/drivers/xhci-hcd/unbind 2>/dev/null
     done
@@ -71,9 +118,29 @@ xhci_recover() {
     for x in $XHCI; do
         echo "$x" > /sys/bus/platform/drivers/xhci-hcd/bind 2>/dev/null
     done
-    sleep 12
-    log "xhci_recover: done, phys=$(ls /sys/class/ieee80211/ 2>/dev/null | wc -l)"
+
+    # 关键：不能固定 sleep 12 就返回。实测 bind 后 12 秒 phy 仍可能为 0
+    # （日志 "done, phys=0"），导致锁被过早释放、下一个实例在中间态里看到空控制器。
+    # 改成轮询：等到 phy 数恢复到 _phy_before（或至少 1）为止，上限 40 秒。
+    _want=$_phy_before
+    [ "$_want" -lt 1 ] && _want=1
+    _wait=0
+    while [ "$_wait" -lt 40 ]; do
+        _now_phy=$(ls /sys/class/ieee80211/ 2>/dev/null | wc -l)
+        [ "$_now_phy" -ge "$_want" ] && break
+        sleep 2
+        _wait=$((_wait + 2))
+    done
+    _phy_after=$(ls /sys/class/ieee80211/ 2>/dev/null | wc -l)
+    log "xhci_recover: done, phys=$_phy_after (waited ${_wait}s)"
+
+    rm -rf "$_XHCI_LOCK"
+    trap - EXIT INT TERM HUP
+    [ "$_phy_after" -ge 1 ] && return 0
+    return 1
 }
+
+
 
 # 探测某张卡能否真正建接口；不行就先做一次 xhci 复位
 ensure_card_usable() {
@@ -332,7 +399,25 @@ watch_loop() {
             log "watch: sta not connected -> reconnect (no scan)"
             setup_sta || true
         else
-            FAIL_STA=0
+            # 已连接但没 IP（DHCP 失败 / 租约丢了）也要补 —— 实测出现过
+            # "wwan0 operstate=up + link Connected + 无 IP"，而旧逻辑走这个 else
+            # 直接 FAIL_STA=0 当一切正常，结果板子看着 online 却完全不能上网。
+            # 只续租 DHCP，不重建接口（重建会连带影响 AP）。
+            _sta_ip=$(ip -4 addr show "$STA_IF" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p')
+            if [ -z "$_sta_ip" ]; then
+                if [ "$FAIL_STA" -lt 3 ]; then
+                    log "watch: sta connected but NO IP -> renew dhcp (fail#$FAIL_STA)"
+                    FAIL_STA=$((FAIL_STA + 1))
+                    udhcpc -i "$STA_IF" -t 8 -T 3 -q -n >/dev/null 2>&1
+                    log "watch: after renew, ip=$(ip -4 addr show $STA_IF 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p')"
+                else
+                    log "watch: sta no-ip persists (fail#$FAIL_STA), raising COOL"
+                    FAIL_STA=$((FAIL_STA + 1))
+                    COOL=120
+                fi
+            else
+                FAIL_STA=0
+            fi
         fi
 
         # AP：接口不存在或 hostapd 没了才重建
@@ -364,6 +449,7 @@ watch_loop() {
         fi
     done
 }
+
 
 status() {
     echo "--- phy ---"
@@ -419,7 +505,7 @@ case "${1:-up}" in
     ap)     setup_ap ;;
     tproxy) setup_tproxy ;;
     sbin)   setup_singbox ;;
-    watch)  pgrep -f 'dual-card.sh watch' >/dev/null 2>&1 && { echo "watch already running pid=$(pgrep -f 'dual-card.sh watch' | head -1)"; exit 0; }
+    watch)  pgrep -f 'dual-card.sh watch_loop' >/dev/null 2>&1 && { echo "watch already running pid=$(pgrep -f 'dual-card.sh watch_loop' | head -1)"; exit 0; }
             echo "starting watch loop"
             setsid /etc/dual-card.sh watch_loop >/dev/null 2>&1 </dev/null &
             sleep 1
