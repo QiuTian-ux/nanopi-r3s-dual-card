@@ -180,6 +180,67 @@ sleep 12
   调优后复测被 Cloudflare 限流，拿不到有效对比数字。Sysctl 配置见
   `03-board-scripts/sysctl/99-wifi-tune.conf`，改动本身无害，但**别指望它突破校园网出口上限**。
 
+
+## 脱机可用（拔掉上游也能用）
+
+**板子脱离上游网络（校园网认证失败 / 没插上游 / 上游断开）时，本地功能不受影响：**
+
+| 功能 | 脱机时 | 依赖 |
+|---|---|---|
+| **AP 热点广播** | ✅ 正常 | 只需 3-1.1 卡（AP） |
+| **AP 客户端拿 IP** | ✅ 正常 | dnsmasq DHCP（br-lan，`192.168.1.100-249`） |
+| **本地 Web 控制台** | ✅ `http://192.168.1.1/` | uhttpd（80/443） |
+| **SSH** | ✅ 22 端口 | dropbear |
+| **本地域名解析** | ✅ `OpenWrt.lan` → 192.168.1.1 | dnsmasq 静态 |
+| **局域网互访** | ✅ 不进 tproxy | nft 规则里 `192.168.0.0/16` 已 return |
+| 外网访问 | ❌ 正常（没上游） | 必须有上游 |
+
+### 前置条件：`uhttpd` 必须启用
+
+```sh
+/etc/init.d/uhttpd enable
+/etc/init.d/uhttpd start
+```
+
+**默认是 disabled 的**，不启用就只能 SSH 不能开网页。
+
+### 关键修复：USB 路径不能硬编码 `3-1.x`
+
+**这是"脱机就没网"最隐蔽的原因。** MT7612U 卡掉线重枚举后，可能落到 **USB2 半区（`2-1.1` / `2-1.3`）**而不再是 USB3 半区（`3-1.x`）。原脚本硬编码 `phy_by_substr '3-1.1'`：
+
+```sh
+PHY=$(phy_by_substr '3-1.1')     # 卡在 2-1.1 时就返回空
+[ -z "$PHY" ] && PHY=$(phy_by_substr '3-1.3')
+[ -z "$PHY" ] && { log "ap: no phy found"; return 1; }   # ← AP 建不起来
+```
+
+**后果**：AP 和 STA 都建不起来，只剩 LAN，完全没网。
+
+**修法**：用 `-1.1` / `-1.3`（同时匹配 `2-1.x` 和 `3-1.x`）：
+
+```sh
+P13=$(phy_by_substr '-1.3')
+P11=$(phy_by_substr '-1.1')
+PHY=$(phy_by_substr '-1.1')
+```
+
+**验证**：卡在 `2-1.x` 时跑 `up` 也能正常起双卡（已实测）。
+
+### 脱机时的 DNS 行为
+
+- **本地名**（`OpenWrt.lan` 等）由 dnsmasq 直接答，**不依赖上游**
+- **外域名**走 `dnsmasq → 127.0.0.1:5353 (sing-box) → 223.5.5.5`，脱机时全失败（正常）
+- 如果想让某个自定义域名（比如本地控制台）**永远可解析**，加 dnsmasq 静态条目：
+
+```sh
+uci add_list dhcp.@dnsmasq[0].address='/你的域名/192.168.1.1'
+uci commit dhcp
+/etc/init.d/dnsmasq restart
+```
+
+`/etc/config/dhcp` 里已经预置了 16 个 captive-portal 检测域名指向 `192.168.1.1`
+（`connectivitycheck.gstatic.com` 等），这样手机连上 AP 时**不会显示"无互联网"警告**。
+
 ## 网速实测（供参考，标明口径）
 
 | 场景 | 结果 |

@@ -132,8 +132,8 @@ setup_sta() {
         return 1
     }
 
-    P13=$(phy_by_substr '3-1.3')
-    P11=$(phy_by_substr '3-1.1')
+    P13=$(phy_by_substr '-1.3')
+    P11=$(phy_by_substr '-1.1')
     if [ -n "${P13:-}" ] && _setup_sta_on "$P13" 0; then return 0; fi
 
     # 关键：绝不 fallback 到 3-1.1。
@@ -149,8 +149,8 @@ setup_sta() {
 
 setup_ap() {
     # 3-1.1 做 AP（这张卡一直稳定）；3-1.3 做 AP 会在 START_AP 后 0.4 秒崩 MCU。
-    PHY=$(phy_by_substr '3-1.1')
-    [ -z "${PHY:-}" ] && PHY=$(phy_by_substr '3-1.3')
+    PHY=$(phy_by_substr '-1.1')
+    [ -z "${PHY:-}" ] && PHY=$(phy_by_substr '-1.3')
     [ -z "${PHY:-}" ] && { log "ap: no phy found"; return 1; }
 
     # 如果 STA 已经占了同一个 phy（降级模式：3-1.3 不可用），就不能再建 AP，
@@ -185,19 +185,9 @@ wpa=2
 wpa_passphrase=$HOTSPOT_PASS
 wpa_key_mgmt=WPA-PSK
 rsn_pairwise=CCMP
-# 带宽三档实测（2026-12-07，同一块 mt76x2u 做 AP）：
-#
-#   VHT80 (80MHz)  → beacon 数据写进 MT_BEACON_BASE(0xc000)、pre_tbtt_work 每 100ms 在跑、
-#                    mt76x02_write_beacon 返回成功，但硬件不发
-#                    （MT_TX_STA_0(0x170c) 的 BEACONS 计数不增长、tx_packets 30 秒只有 4 个），
-#                    客户端完全扫不到。**不可用**。
-#   20MHz no-HT    → tx_packets 30 秒 7115、能扫能连，但理论只 40-70Mbps，卡在 70Mbps 出口临界点。
-#   HT40 (40MHz)   → tx_packets 30 秒 5103、能扫能连，**实测 110Mbps** ← 用这个
-#
-# 所以：开 ieee80211n + ht_capab，但**绝不要开** ieee80211ac / vht_oper_*（那是 80MHz 的开关）。
+#ieee80211ac=1
 ieee80211n=1
 ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]
-#ieee80211ac=1
 #vht_oper_chwidth=1
 #vht_oper_centr_freq_seg0_idx=155
 EOF
@@ -370,7 +360,7 @@ case "${1:-up}" in
         status
         ;;
     recover) xhci_recover ;;
-    probe)   ensure_card_usable "${2:-3-1.3}" && echo probe-ok || echo probe-fail ;;
+    probe)   ensure_card_usable "${2:--1.3}" && echo probe-ok || echo probe-fail ;;
     sta)    setup_sta ;;
     ap)     setup_ap ;;
     tproxy) setup_tproxy ;;
@@ -393,3 +383,4 @@ case "${1:-up}" in
         ;;
     *) echo "usage: $0 up|sta|ap|tproxy|sbin|watch|recover|probe|status|down"; exit 2 ;;
 esac
+
