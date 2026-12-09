@@ -33,7 +33,7 @@ HOTSPOT_PASS='<WIFI_PASSWORD>'
 AP_CHANNEL=149
 AP_HWMODE=a
 SB_PORT=1082
-LOG=/var/log/dual-card.log
+LOG=/root/dual-card.log
 HAP_CONF=/etc/hostapd-dual.conf
 
 log() { echo "$(date '+%m-%d %H:%M:%S') $*" >> "$LOG"; }
@@ -358,7 +358,7 @@ setup_singbox() {
     killall -9 sing-box 2>/dev/null
     sleep 2
     mkdir -p /tmp/log
-    setsid "$SB" run -c /etc/sing-box/config.json >/tmp/log/sing-box.log 2>&1 </dev/null &
+    setsid "$SB" run -c /etc/sing-box/config.json >/root/sing-box.log 2>&1 </dev/null &
     sleep 8
     if pgrep -f 'sing-box run' >/dev/null 2>&1; then
         log "singbox: started pid=$(pgrep -f 'sing-box run' | head -1) binary=$SB"

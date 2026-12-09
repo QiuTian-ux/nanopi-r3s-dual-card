@@ -969,3 +969,141 @@ setsid: can't execute '/etc/dual-card.sh': Permission denied
 - 当前 `mt76x2u.ko` md5 = `dc2fddcf260d0a6bf7160140ff4a3ebf`（239384 字节，**带调试打印**），既不是无补丁版（`773f10cf`）也不是 A-MSDU 补丁版（`1da8ccad`, 229472 字节）
 
 **下一步**：部署真正的 A-MSDU 补丁版模块（限制 SS 下每 TID 的 A-MSDU 到 3039 字节），从源头减少 STA 卡抖动。但即使不修这个，"AP 不再跟着消失"已经解决了用户感受到的问题。
+
+---
+
+## A-MSDU 干净版模块构建 + 部署（2026-12-09 13:30-14:00）
+
+### 构建：去掉调试打印，只留正式补丁
+
+源码树 `/root/mt76-src` 里有 7 个文件被改，先分类再清理：
+
+| 文件 | 改动 | 性质 | 处理 |
+|---|---|---|---|
+| `mt76x02_beacon.c` | +27 | 全是 `mt76bcnstat` 调试 | `git checkout` 恢复 |
+| `mt76x02_usb_core.c` | +12 | 全是 `mt76bcnskip` 调试 | `git checkout` 恢复 |
+| `mt76x02_util.c` | +116 | 922 RX过滤 + 922 MT_MAC_ADDR + 930 offchannel | 保留 |
+| `mt76x2/usb.c` | +27 | 924 A-MSDU 3039 | 保留 |
+| `mt76x2/usb_init.c` | +11 | 922 config_mac_addr_list | 保留 |
+| `mt76x2/usb_mac.c` | +15 | 920 RxQ 等待 200→20 次 | 保留 |
+| `mt76x2/usb_phy.c` | +36 | 921 skip_rf_cal（保留）+ 2 个 `mt76bwdbg` dev_info（删） | 手工删 dev_info |
+
+清理后 diff：5 文件 195 行新增、0 调试。
+
+编译（`clean → prepare → 覆盖 → compile`，OpenWrt 纪律）：
+
+```
+mt76x2u.ko       238840B  327e32b20d02633847432e7f5bba57c6
+mt76x02-lib.ko   656112B  3cbcc413aaa079798c748af3244d5e59
+mt76x02-usb.ko   145808B  edc81376cb838dbd01833b794ef308a0
+mt76.ko         1159872B  02c760d45d12b8979dc146e60017fdca  (未变)
+mt76-usb.ko      187800B  1e0fe264cc355b0e66ac03c8a3558d0a  (未变)
+mt76x2-common.ko 227968B  147df4034493ad8306728ed98bd6b984  (未变)
+```
+
+**验证四项全过**：
+- `mov w4, #0xbdf // #3039` ✓（A-MSDU 补丁编进去了）
+- `this_module` = 0x280 = 640 ✓
+- 调试关键词（`mt76bcnstat`/`mt76bcnskip`/`mt76bwdbg`/`mt76dbg`）= 0 ✓
+- `mt76x2u_sta_add` 符号存在 ✓
+
+**md5 前 12 位 `327e32b20d02` 正好等于仓库 `02-prebuilt/` 里记录的干净生产版。**
+
+### 部署：3 个模块替换 + reboot
+
+```
+mt76x02-lib.ko   39eb9baa → 3cbcc413  （板子上原来是含 bcnstat 调试的版本）
+mt76x02-usb.ko   e1a92a36 → edc81376
+mt76x2u.ko       dc2fddcf → 327e32b2  （板子上原来是含 bwdbg 调试的版本）
+```
+
+备份在板子 `/root/ko-backup-133718/`。reboot 后 **89 秒全部就绪**（uptime 71s 时 IP 到手）。
+
+### 15 分钟稳定性观察：前 8 分钟完美，第 8 分钟 AP 卡 USB 层挂掉
+
+第一次观察脚本漏了 `time.sleep()`，31 次采样 5 秒跑完（uptime 只涨 5 秒），结论无效。修正后重跑：
+
+```
+t+0 ~ t+480s（前 8 分钟）：
+  wwan=up  ap=up  cli=1  apid=5599  sig=-39~-47  usb+0  mcu+0   ← 完美
+
+t+510s 起：
+  ap=--（接口消失）  cli=0
+t+570s 起：USB disconnect +1 → +4
+```
+
+**watch_loop 日志**：
+```
+13:49:13  watch: ap down (fail#0) -> rebuild
+13:49:13  ap: skipped (phy phy3 已被 STA 占用，需 3-1.3 恢复才能真正双卡)
+13:50:14  watch: ap down (fail#1) -> rebuild
+13:51:14  watch: ap down (fail#2) -> rebuild
+13:52:14  watch: ap still down (fail#4), backing off to 180s
+```
+
+### 真因：AP 卡（3-1.1）在 USB 传输层崩溃，不是驱动逻辑
+
+```
+[ 888.7] usb 3-1.1: reset SuperSpeed USB device number 7
+[ 889.4] mt76x2u 3-1.1:1.0: probe with driver mt76x2u failed with error -110   ← ETIMEDOUT
+[1008.2] usb 3-1.1: unable to get BOS descriptor set
+[1008.2] usb 3-1.1: device firmware changed
+[1008.2] usb 3-1.1: USB disconnect, device number 7
+[1013.6] usb 3-1.1: device descriptor read/all, error -110
+[1024.0] unable to read config index 0 descriptor/start: -71                    ← EPROTO
+[1024.0] usb 3-1-port1: attempt power cycle
+[1030.4] mt76x2u 3-1.1:1.0: ASIC revision: ffffffff                            ← 读到全 1
+[1030.9] mt76x2u 3-1.1:1.0: probe with driver mt76x2u failed with error -110
+```
+
+**判据链**：
+- `ASIC revision: ffffffff` = USB 读到全 1 = 通信完全断
+- `device descriptor read/all, error -71` = 标准请求都失败
+- `attempt power cycle` 由 USB 核心自己发起，**也失败了**
+- 整控制器 `xhci-hcd.8/9.auto` unbind/bind 后，**3-1.1 连探测都没有**（端口上没设备）
+
+**结论：卡已经从 USB 总线上掉了，且软件层无法拉回。`/sys/bus/usb/devices/3-1.1` 目录不存在。**
+
+### 应急处置：把唯一幸存的卡（3-1.3）切回 STA
+
+```
+killall hostapd → iw dev wlan_ap del → iw phy phy9 interface add wwan0 type managed
+ip link set wwan0 address 24:69:8E:14:A9:A7 → up
+iw dev wwan0 connect SXIT_Teacher 5220 aa:b4:bb:8b:b3:dc
+udhcpc → 172.16.190.124/17, default via 172.16.255.254
+```
+
+结果：板子自己**能上网**（代理 egress 69.8.140.87、ping 网关 0% 丢包），但**没有热点**。
+
+`watch_loop` 后续尝试在 3-1.3 上建 AP（`13:56:45 ap: up phy=phy9`），但下一次 full-up 又把它切回 STA —— 优先级冲突，最终 `13:58:31 watch: ap still down (fail#6), backing off to 180s` 放弃。
+
+### 这次故障与新模块的关系：无法判定
+
+**支持"无关"的证据**：
+- 前 8 分钟完全正常（新模块在跑）
+- 故障指纹是 USB 传输层错误（`-110`/`-71`/`ASIC revision ffffffff`），不是驱动逻辑错误
+- A-MSDU 补丁是**限制**长度（3039 < 3072），负载反而变小
+
+**支持"有关"的可能**：
+- 时间上吻合（部署后 10 分钟内）
+- 之前板子上跑的是带调试打印的版本，射频路径略有不同
+
+**无法回滚验证**：卡已经不在总线上，回滚模块也测不出来。
+
+### 需要的物理操作
+
+**第一步：断 hub 外接电源 10 秒再插回**（不是断板子电源 —— 记忆里记过 hub 外接供电后板子断电不等于卡断电）。
+
+**第二步：如果还不行，把 AP 卡换到 hub 的另一个口**（3-1.2 或 3-1.4），排除端口损坏。
+
+**第三步：如果换口也不行** —— 卡硬件损坏，需要换卡。
+
+### 当前板子状态（2026-12-09 14:00）
+
+```
+uptime 1249s
+phy 只有 phy10（3-1.3）
+wwan0 = up, 172.16.190.124/17, 代理 69.8.140.87 ✓
+无热点（AP 卡 3-1.1 物理缺失）
+watch_loop pid=6899 在跑，已对 AP 重建退避到 180s
+```
