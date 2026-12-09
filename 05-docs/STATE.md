@@ -780,3 +780,92 @@ COOL=5 那轮:   检测 15s + recover 14s + ap 9s + sta 17s = 45s
 - `setup_sta` 的 `iw connect` → 已经是直连 BSSID 不走 scan 了，没有更快的路径
 
 **所以 41 秒就是这个硬件组合的下限，接受它。**
+
+---
+
+## 「老断 / 不间断重启」排查（2026-12-09）
+
+### 实测结论：板子没有在重启
+
+连续监测 uptime：
+
+```
+12:42:38  uptime 45s    （用户应该刚断电重启过）
+12:44:xx  uptime 102s
+12:45:xx  uptime 139s → 169s（+30s，稳定）
+12:47:xx  uptime 220s
+12:48:xx  uptime 288s
+12:49:xx  uptime 336s → 422s
+12:51:xx  uptime 488s
+```
+
+**全程单调递增，无归零。8 分钟内零重启。**
+
+同时：
+
+| 项 | 状态 |
+|---|---|
+| AP 广播 | ✅ 电脑扫到 `我言秋日胜春朝`，88% 信号，ch149 802.11n |
+| 手机连接 | ✅ OnePlus-Ace-6-Ultra，-40 dBm，216-300 Mbps |
+| DHCP | ✅ 租约 `192.168.1.241` |
+| 上网 | ✅ conntrack 613 条连接，板子 ping 手机 0% 丢包 |
+| 代理 | ✅ egress 69.8.140.87 |
+| USB | ✅ 开机后零新事件（前 37 秒的 7 次 disconnect 全是 `xhci_recover` 的正常 unbind） |
+
+### 唯一异常：tx retries 偏高
+
+```
+tx retries 每秒 +40（ severed 阈值：<5 正常，10-30 偏高，>30 严重）
+但 signal -40 dBm（完美）、bitrate 216-300 Mbps（满速）
+```
+
+**信号完美 + 速率满 + 重传狂涨 = 不是信号问题。** 两个可能：
+
+① **双 USB 卡同板互扰**（AP 5745 发射 ↔ STA 5220 发射，天线隔几厘米）
+② **手机 WiFi 省电模式**：休眠时收不到包 → AP 重传（统计上的假象，不影响醒着时的体验）
+
+**降功率实测反而更糟**（`max_txpower=12` → 重传 +54/s，信号掉到 -43），说明功率不是干扰源，已恢复 19 dBm。
+
+### 为什么之前查不出原因
+
+**`/var/log` 是 tmpfs（`readlink -f /var/run` = `/tmp/run`），reboot 就清空。**
+而 `hostapd` 的输出被 `>/dev/null 2>&1` 完全丢弃 —— 连"手机为什么连不上"都看不到。
+
+### 本次做的三件事（让下次能查到）
+
+**① 日志移出 tmpfs（持久化到 /root，在 overlay 上）**
+
+```sh
+/var/log/dual-card.log  -> /root/dual-card.log
+/var/log/sing-box.log   -> /root/sing-box.log
+hostapd 输出             -> /root/hostapd.log（原来是 /dev/null）
+```
+
+**② boot-history.log：记录每次启动 + 上次运行了多久**
+
+```
+2026-12-09 12:43:26  boot  btime=1796791xxx  上次boot距今=xxx s(约x m)
+```
+`GAP < 600` 会标记 `!!10分钟内重启过` —— 一眼看出是不是在重启循环。
+
+**③ linkwatch.sh：状态变化才记录（每 10 秒检查）**
+
+记录三类事件：
+- `REBOOT`（uptime 变小）
+- `AP_CLIENT`（客户端数变化）
+- `WWAN` / `AP_IF`（接口状态变化）
+
+挂在 `watch_loop` 每轮 + cron 每分钟兜底。实测已抓到第一条：`12:50:05 AP_CLIENT 1 -> 0`（是我重建 AP 导致的，预期内）。
+
+### 两个新踩的坑
+
+① **`max_txpower` 不是 hostapd 的合法配置项**：写入后 hostapd 直接 `unknown configuration item` 启动失败。要限功率只能不能在 conf 里写这一项。
+
+② **`iw dev wlan_ap set txpower fixed <mBm>` 只生效一次且改不回来**：
+- 第一次 `fixed 1200` 时显示仍是 19.00，但后来变成 12.00（延迟生效）
+- 再设 `fixed 1900` 或 `auto` 都无效，永远停在 12.00
+- **唯一恢复办法是重建 AP**（`killall hostapd` + `setup_ap`），hostapd 会重新设回 19 dBm
+
+### 下一步
+
+**等下次真的"断"了，查 `/root/link-events.log` + `/root/boot-history.log` + `/root/hostapd.log` 就能定位。** 现在三者都持久化，不会再丢。

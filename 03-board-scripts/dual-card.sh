@@ -306,7 +306,7 @@ EOF
 
     cp -f "$EXPECT" "$HAP_CONF"
 
-    hostapd -B -P /var/run/hostapd-dual.pid "$HAP_CONF" >/dev/null 2>&1
+    hostapd -B -P /var/run/hostapd-dual.pid "$HAP_CONF" >>/root/hostapd.log 2>&1
     sleep 4
 
     # 成功判据三条齐：接口 up + 新 pidfile 里的进程活着 + operstate=up。
@@ -377,6 +377,7 @@ watch_loop() {
     log "watch: start (interval=${COOL}s)"
     while :; do
         sleep "$COOL"
+        /root/linkwatch.sh 2>/dev/null
 
         # STA：接口不存在或没连上时，走一次完整 up（含 xhci 复位），
         # 因为 3-1.3 崩过之后单独重建接口是没用的，必须整套复位+重装配。
