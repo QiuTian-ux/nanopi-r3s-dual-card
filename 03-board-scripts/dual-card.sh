@@ -453,8 +453,9 @@ watch_loop() {
                 COOL=180
                 log "watch: ap still down (fail#$FAIL_AP), backing off to ${COOL}s"
             else
-                log "watch: ap gave up after $FAIL_AP failures (避免耗尽内核 file 句柄), stopping watchdog"
-                break
+                log "watch: ap gave up after $FAIL_AP failures, backing off to 600s (card may come back)"
+                FAIL_AP=0
+                COOL=600
             fi
         else
             FAIL_AP=0

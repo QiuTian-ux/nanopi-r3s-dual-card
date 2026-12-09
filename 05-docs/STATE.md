@@ -1107,3 +1107,96 @@ wwan0 = up, 172.16.190.124/17, 代理 69.8.140.87 ✓
 无热点（AP 卡 3-1.1 物理缺失）
 watch_loop pid=6899 在跑，已对 AP 重建退避到 180s
 ```
+
+---
+
+## AP 卡 USB 层崩溃 → 物理断电恢复，以及随后的三处加固（2026-12-09 14:00-14:15）
+
+### A-MSDU 干净版模块部署后的第一轮观察：前 8 分钟完美，第 8 分钟 AP 卡崩
+
+```
+t+0   ~ t+480s   wwan=up ap=up cli=1 apid=5599 sig=-39~-47 usb+0 mcu+0   完美
+t+510s 起        ap=-- (接口消失) cli=0
+t+570s 起        USB disconnect +1 → +4
+```
+
+dmesg 决定性指纹（全部是 USB 传输层错误，**不是驱动逻辑**）：
+
+```
+[ 888.7] usb 3-1.1: reset SuperSpeed USB device number 7
+[ 889.4] mt76x2u 3-1.1:1.0: probe with driver mt76x2u failed with error -110   ← ETIMEDOUT
+[1008.2] usb 3-1.1: device firmware changed
+[1024.0] unable to read config index 0 descriptor/start: -71                    ← EPROTO
+[1024.0] usb 3-1-port1: attempt power cycle                                    ← USB 核心自己断电重试，失败
+[1030.4] mt76x2u 3-1.1:1.0: ASIC revision: ffffffff                            ← 读到全 1
+```
+
+**软复位全部无效**：单设备 unbind/bind、整控制器 `xhci-hcd.8/9.auto` unbind/bind、
+`/sys/bus/usb/drivers/usb/{unbind,bind}` —— 之后 `3-1.1` 连探测都没有，目录不存在。
+
+### 用户物理断 hub 外接电源 10 秒后，AP 卡自行恢复
+
+恢复后立刻确认：
+
+```
+3-1.1: 0e8d:7612 devnum=10 speed=5000   ← 回来了
+3-1.3: 0e8d:7612 devnum=9  speed=5000
+phy11 = STA (24:69:8e:14:a9:a7)
+phy12 = AP  (90:de:80:4e:33:f8)
+```
+
+**这条再次印证记忆里的那条：hub 接了外接供电后，断板子电源 ≠ 断卡电源。**
+必须断 hub 外接电（或拔卡自己），reboot 与软件 unbind 都救不回来。
+
+### 加固一：`ap gave up` 后不再永久退出
+
+原来 `watch_loop` 在 AP 连续失败 6 次后 `break` 退出，**之后就算卡回来了也永不恢复**
+——本次就是这样：AP 卡 14:02 回来后，watch_loop 早在 14:01:45 就已经退出，热点一直没起来。
+
+改成：
+
+```diff
+-                log "watch: ap gave up after $FAIL_AP failures (避免耗尽内核 file 句柄), stopping watchdog"
+-                break
++                log "watch: ap gave up after $FAIL_AP failures, backing off to 600s (card may come back)"
++                FAIL_AP=0
++                COOL=600
+```
+
+**纪律**：任何自愈循环的「放弃」都应该是**降频继续看**，而不是退出进程。
+退出的守护等于把设备变成「必须人工介入」，这对无人值守设备是最差的失败模式。
+
+### 加固二：日志真正落到持久分区
+
+之前只是把 `/var/log/dual-card.log` 做成指向 `/root/dual-card.log` 的符号链接 ——
+但 **`/var/log` 自身在 tmpfs 上（`/tmp/log`），reboot 后整个目录重建，符号链接消失**，
+日志又回到 tmpfs，重启即丢。
+
+正确做法是**改脚本里的路径常量**：
+
+```sh
+LOG=/root/dual-card.log          # 原来是 /var/log/dual-card.log
+hostapd -B -P ... -f /root/hostapd.log "$HAP_CONF"
+setsid "$SB" run ... >/root/sing-box.log 2>&1
+/etc/init.d/dual-card: ... up >>/root/dual-card.log 2>&1 &
+```
+
+**判据**：`readlink -f /var/log` 指向 `/tmp/log` 时，任何「往 /var/log 写并期望持久化」的做法都是错的。
+
+### 加固三：日志模块的日志级别问题
+
+`hostapd -f /root/hostapd.log` 在没有任何 WARN 级事件时文件是 0 字节 ——
+这不是没写，是 hostapd 默认只记 WARN+。要看到 association/deauth 级别的记录，
+得在 conf 里加 `logger_syslog_level` 或命令行加 `-d`（代价是巨量输出）。
+本次 0 字节恰好说明**没有 deauth 事件**，是好事。
+
+### 当前状态（2026-12-09 14:05）
+
+```
+uptime 1635s
+phy11 (STA) / phy12 (AP)   两张卡都在
+wwan0 = up, 172.16.190.124/17, 代理 69.8.140.87
+wlan_ap = up, ch149 40MHz, 客户端 1
+hostapd = 20004   watch_loop = 20875
+模块: mt76x02-lib 3cbcc413 / mt76x2u 327e32b2（A-MSDU 3039 补丁 + 零调试）
+```
