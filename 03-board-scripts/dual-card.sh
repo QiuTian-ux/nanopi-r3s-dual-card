@@ -306,7 +306,7 @@ EOF
 
     cp -f "$EXPECT" "$HAP_CONF"
 
-    hostapd -B -P /var/run/hostapd-dual.pid "$HAP_CONF" >>/root/hostapd.log 2>&1
+    hostapd -B -P /var/run/hostapd-dual.pid -f /root/hostapd.log "$HAP_CONF" 2>/dev/null
     sleep 4
 
     # 成功判据三条齐：接口 up + 新 pidfile 里的进程活着 + operstate=up。
@@ -374,7 +374,8 @@ watch_loop() {
     FAIL_AP=0
     FAIL_STA=0
     COOL=10
-    log "watch: start (interval=${COOL}s)"
+    echo $$ > /var/run/dual-card-watch.pid
+    log "watch: start (interval=${COOL}s) pid=$$"
     while :; do
         sleep "$COOL"
         /root/linkwatch.sh 2>/dev/null
@@ -383,14 +384,25 @@ watch_loop() {
         # 因为 3-1.3 崩过之后单独重建接口是没用的，必须整套复位+重装配。
         if ! iw dev "$STA_IF" info >/dev/null 2>&1; then
             if [ "$FAIL_STA" -lt 2 ]; then
-                log "watch: sta missing (fail#$FAIL_STA) -> full up (含 xhci 复位)"
-                FAIL_STA=$((FAIL_STA + 1))
-                COOL=120
-                xhci_recover
-                iw reg set CN 2>/dev/null
-                sleep 2
-                setup_ap
-                setup_sta
+                # 关键：先看 USB 卡还在不在总线上。
+                # 卡在 = 只是接口/phy 丢了 -> 只重建 STA 接口，绝不动 AP
+                #         （动 AP = 热点消失，手机看到的就是 WiFi 列表里没了）
+                # 卡不在 = 真掉了 -> 必须拆总线复位
+                if [ -d /sys/bus/usb/devices/3-1.3 ] && [ -e /sys/bus/usb/devices/3-1.3/idProduct ]; then
+                    log "watch: sta missing (fail#$FAIL_STA) but card ALIVE -> rebuild STA only (AP untouched)"
+                    FAIL_STA=$((FAIL_STA + 1))
+                    COOL=30
+                    setup_sta || true
+                else
+                    log "watch: sta missing (fail#$FAIL_STA) and card GONE -> full up (含 xhci 复位)"
+                    FAIL_STA=$((FAIL_STA + 1))
+                    COOL=120
+                    xhci_recover
+                    iw reg set CN 2>/dev/null
+                    sleep 2
+                    setup_ap
+                    setup_sta
+                fi
             else
                 log "watch: sta missing (fail#$FAIL_STA), backing off to 300s"
                 FAIL_STA=$((FAIL_STA + 1))
@@ -506,11 +518,21 @@ case "${1:-up}" in
     ap)     setup_ap ;;
     tproxy) setup_tproxy ;;
     sbin)   setup_singbox ;;
-    watch)  pgrep -f 'dual-card.sh watch_loop' >/dev/null 2>&1 && { echo "watch already running pid=$(pgrep -f 'dual-card.sh watch_loop' | head -1)"; exit 0; }
+    watch)  _WP=/var/run/dual-card-watch.pid
+            if [ -f "$_WP" ] && kill -0 "$(cat $_WP 2>/dev/null)" 2>/dev/null; then
+                echo "watch already running pid=$(cat $_WP)"
+                exit 0
+            fi
+            rm -f "$_WP"
             echo "starting watch loop"
             setsid /etc/dual-card.sh watch_loop >/dev/null 2>&1 </dev/null &
-            sleep 1
-            echo "watch pid=$(pgrep -f 'dual-card.sh watch_loop' | head -1)" ;;
+            sleep 3
+            _N="$(cat "$_WP" 2>/dev/null)"
+            if [ -n "$_N" ] && kill -0 "$_N" 2>/dev/null; then
+                echo "watch pid=$_N"
+            else
+                echo "watch START FAILED (no pidfile)"; exit 1
+            fi ;;
     watch_loop) watch_loop ;;
     status) status ;;
     down)

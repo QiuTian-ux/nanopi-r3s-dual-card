@@ -869,3 +869,103 @@ hostapd 输出             -> /root/hostapd.log（原来是 /dev/null）
 ### 下一步
 
 **等下次真的"断"了，查 `/root/link-events.log` + `/root/boot-history.log` + `/root/hostapd.log` 就能定位。** 现在三者都持久化，不会再丢。
+
+---
+
+## 「WiFi 列表里热点反复消失」的根因与修复（2026-12-09）
+
+### 用户描述
+
+> 正常使用的时候网忽然没了，就是没了在 wifi 列表，一会就又有了，估计是重启阶段，会拒绝接入一段时间，然后才能正常连，过一会就又没 WiFi。
+
+### 根因：STA 卡一抖，整条 USB 总线被拆，AP 跟着消失
+
+`watch_loop` 检测到 STA 接口消失时，**无条件调 `xhci_recover`**（拆整个 xHCI 控制器，unbind/bind 两个控制器）。因为两张卡挂在**同一个控制器 + 同一个 hub** 下，拆总线等于把 AP 卡也一起断电重枚举：
+
+```
+13:08:22  watch: sta missing (fail#0) -> full up (含 xhci 复位)
+13:08:22  xhci_recover: 2 个控制器 (phy before=0)
+13:08:34  xhci_recover: done, phys=2 (waited 4s)     ← 20 秒空窗
+13:08:42  ap: up phy=phy4 ... pid=16670              ← 热点"重新出现"
+13:08:56  sta: connected phy=phy5 ... ip=172.16.190.124
+```
+
+**手机侧看到的正是**：热点从列表消失 → 20 秒后重新出现 → 连上要 10-15 秒（hostapd 启动 + 4 次握手）→ 正常用一会儿 → STA 再抖 → 再来一遍。
+
+### 修复：卡还在总线上时只重建接口，不动 AP
+
+关键判据 —— **USB 卡有没有真的掉**：
+
+```sh
+if [ -d /sys/bus/usb/devices/3-1.3 ] && [ -e /sys/bus/usb/devices/3-1.3/idProduct ]; then
+    # 卡在总线上 = 只是接口/phy 丢了 → 只重建 STA 接口
+    log "watch: sta missing (fail#$FAIL_STA) but card ALIVE -> rebuild STA only (AP untouched)"
+    COOL=30
+    setup_sta || true
+else
+    # 卡真掉了 → 必须拆总线
+    log "watch: sta missing (fail#$FAIL_STA) and card GONE -> full up (含 xhci 复位)"
+    COOL=120
+    xhci_recover; iw reg set CN; sleep 2; setup_ap; setup_sta
+fi
+```
+
+### 实测验证（删 wwan0 模拟接口消失，卡不动）
+
+```
+基线: hostapd PID = 16670, AP 客户端 1
+
+t+5s   wwan=MISSING ap=up pid=16670 cli=1
+t+10s  wwan=down    ap=up pid=16670 cli=1
+t+15s  wwan=up      ap=up pid=16670 cli=1
+t+25s  wwan=up      ap=up pid=16670 cli=1 ip=172.16.190.124/17
+
+日志:
+13:16:33  watch: sta missing (fail#0) but card ALIVE -> rebuild STA only (AP untouched)
+13:16:47  sta: connected phy=phy5 ... ip=172.16.190.124
+```
+
+**AP 的 PID 全程 16670 未变、客户端一直是 1、operstate 一直 up —— 手机完全感觉不到 STA 抖了一下。**
+
+### 顺带修掉的三个 bug（都是我自己引入的）
+
+**① `cp` 覆盖脚本丢了执行权限 → 所有 `setsid script` 全部失败**
+
+```
+setsid: can't execute '/etc/dual-card.sh': Permission denied
+```
+
+成因：`awk -f patch.awk old.sh > /tmp/new.sh && cp -f /tmp/new.sh /etc/dual-card.sh` —— `cp` 会把**源文件权限**（644）带过去，而 `/etc/dual-card.sh` 原本是 755。
+后果极隐蔽：`sh /etc/dual-card.sh watch_loop` 能跑（读文件不需要 x 位），但 `setsid /etc/dual-card.sh watch_loop`（execve）失败 → 开机自启和 `watch` 子命令全部静默失效，**而 `up` 分支能跑完（它用 `sh` 调用）**，所以看起来"系统正常，只是没有看护"。
+**纪律：任何 `cp` 覆盖可执行脚本后必须 `chmod +x`，或改用 `cat > file` + 保留权限。**
+
+**② awk 补丁的 `skip=N` 吃掉了相邻的 case 分支**
+
+`skip=15` 把 `watch_loop) watch_loop ;;` 也删了，导致 `sh /etc/dual-card.sh watch_loop` 走到 `*)` 报 `usage`。
+**纪律：用行号/skip 做文本替换后，必须 `grep -c` 验证所有 case 分支仍在（本次 `grep -nE "^    [a-z_]+\)"` 一眼看出少了 watch_loop）。**
+
+**③ `ps w | grep "dual-card.sh watch_loop"` / `case "$c" in *watch_loop*` 永久自匹配**
+
+这条已经踩过至少三次，今天又踩两次（一次导致误判"already running"，一次导致把自己的 SSH 会话 kill 掉）。
+**唯一可靠做法：用 pidfile（`echo $$ > /var/run/dual-card-watch.pid`）+ `kill -0` 判断，完全不碰字符串匹配。**
+`watch` 子命令已改用 pidfile，`up` 分支里的旧 `pgrep -f 'dual-card.sh watch_loop'` 仍留着（因为它在脚本内部调用，命令行不含该串时不会自匹配 —— 但只要有人从 shell 里手动跑 `dual-card.sh up`，那行也会自匹配）。
+
+### 修复后的完整行为
+
+| 场景 | 修复前 | 修复后 |
+|---|---|---|
+| STA 接口/phy 丢失（卡还在总线） | 拆总线 20 秒，**AP 消失** | 只重建 STA 接口 14 秒，**AP 完全不中断** |
+| STA 卡真掉（USB disconnect） | 拆总线，AP 消失 | 同左（硬件限制，无法避免） |
+| hostapd 自己退出 | watch_loop 重建 AP | 同左 |
+| 板子重启 | 60-87 秒双卡就绪 | 同左 |
+
+### 仍未解决的部分（诚实标注）
+
+**STA 卡为什么会「接口丢失但卡还在总线上」—— 机制未查明。**
+
+可能方向：
+- `mt76x2u` 在 scan 时（`mcu_set_channel ch=1` 那批日志）内部状态出错，把 vif 掉了
+- A-MSDU > 3072B 的 bulk OUT wedge 的轻量表现（卡还没崩，但驱动放弃了 vif）
+- 当前 `mt76x2u.ko` md5 = `dc2fddcf260d0a6bf7160140ff4a3ebf`（239384 字节，**带调试打印**），既不是无补丁版（`773f10cf`）也不是 A-MSDU 补丁版（`1da8ccad`, 229472 字节）
+
+**下一步**：部署真正的 A-MSDU 补丁版模块（限制 SS 下每 TID 的 A-MSDU 到 3039 字节），从源头减少 STA 卡抖动。但即使不修这个，"AP 不再跟着消失"已经解决了用户感受到的问题。
