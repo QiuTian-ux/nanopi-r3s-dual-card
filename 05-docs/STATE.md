@@ -1200,3 +1200,413 @@ wlan_ap = up, ch149 40MHz, 客户端 1
 hostapd = 20004   watch_loop = 20875
 模块: mt76x02-lib 3cbcc413 / mt76x2u 327e32b2（A-MSDU 3039 补丁 + 零调试）
 ```
+
+---
+
+## 2026-12-09 14:40-15:00：热点反复消失的真因是「xHCI 控制器死亡」，已做拓扑级加固
+
+### 一、这次看到的故障链（不是 hub 掉口，也不是驱动逻辑）
+
+四十分钟内控制器死了 4 次，每次两张卡一起消失：
+
+```
+[ 2998.29] xhci-hcd xhci-hcd.9.auto: xHCI host not responding to stop endpoint command
+[ 2998.29] xhci-hcd xhci-hcd.9.auto: xHCI host controller not responding, assume dead
+[ 2998.29] xhci-hcd xhci-hcd.9.auto: HC died; cleaning up
+[ 3705.64] （同上）
+[ 3784.52] （同上，紧随 3779 对 3-1.1 的 reset）
+[ 4227.15] （同上）
+```
+
+关键判据（与以前所有故障都不一样）：
+
+| 观察 | 含义 |
+|---|---|
+| `HC died; cleaning up` + 之后 `/sys/bus/usb/devices/3-1.x` 全消失 | 死的是**控制器**，不是某张卡；同一控制器上的设备全部掉线 |
+| `tx urb failed: -71` 共 622 次，**全部来自 3-1.1（AP 卡）**，3-1.3 零次 | 触发源集中在 AP 卡的 bulk OUT 端点（EPROTO） |
+| 死亡前 40 分钟 dmesg 完全空白（只有 page_pool 重试） | SS 链路是**静默**死的，驱动直到下一次 stop-endpoint 命令才发现 → 命令超时 → 判定 HC 死亡 |
+| 14:48:22 `watch: sta not connected` 早于 14:48:29 的 HC died 7 秒 | 卡先半死（链路层），随后的重连操作把控制器拖死 |
+| 软件 recover（unbind/bind 两个控制器）能救回来 | 卡本身没坏到需要断电；这次不需要拔 hub 电源 |
+
+**结论**：MT7612U 在这套 SS（SuperSpeed）链路 + VL817 hub 组合下会静默丢链路；一旦丢链路，
+任何一次 URB/端点操作都会让 xhci 的 stop-endpoint 命令超时，内核直接判控制器死亡。
+**两张卡在同一个控制器上 = 一张卡出事，热点必然跟着消失。**
+
+### 二、已落地的加固（脚本 v3，`03-board-scripts/dual-card.sh` 649 行）
+
+1. **角色路径可配置 + 支持板载 USB2 口**
+   ```sh
+   USB_AP_PATTERNS="1-1 -1.1"   # 优先板载 USB2.0（HS + 独立控制器 8.auto），其次 hub 第 1 口
+   USB_STA_PATTERNS="-1.3"
+   ```
+   `phy_by_any` / `usb_dev_present` 按片段遍历匹配（**不要**直接拼 `/sys/bus/usb/devices/$片段`，
+   片段不是设备名 —— 初版就这么写错，删接口时被误判成「卡掉了」，把好好的 AP 也拆了，实测抓到）。
+
+2. **xhci_recover 支持只复位一个控制器**
+   ```sh
+   xhci_recover xhci-hcd.9.auto     # 只拆 STA 那个；AP 若在 8.auto 上完全不受影响
+   ```
+   拿不到锁/控制器不在绑定列表时安全跳过，不会把空字符串写进 unbind。
+
+3. **拓扑缓存 `/root/dual-card-topo.conf`**
+   卡掉线后 `/sys` 里查不到它，所以每次成功建好接口时记 `ROLE=控制器`（`ctrl_of_phy` 从
+   `/sys/class/ieee80211/phyN/device` 反解），watch 恢复时按缓存只拆该拆的那个。
+
+4. **watch_loop 分支重写**
+   - STA 接口丢失但**卡还在总线** → 只重建 STA 接口（AP 完全不动）
+   - STA 卡真掉 → 只复位 STA 的控制器 → 重建 STA；AP 若还 up 就**不碰它**（日志 `ap still up -> keep it`）
+   - AP 掉且卡不在总线 → 只复位 AP 的控制器（每轮只试一次，避免狂拆）
+
+### 三、验证（都在板上真跑的）
+
+```
+① 删 wwan0（卡仍在总线）：
+   14:54:09 watch: sta missing (fail#0) but card ALIVE -> rebuild STA only (AP untouched)
+   14:54:25 sta: connected ... ip=172.16.190.124
+   hostapd PID 14828 全程未变（连抓 8 次），AP operstate 一直 up
+② usb_dev_present 单元验证：STA-PRESENT / AP-PRESENT（修复前恒 ABSENT）
+③ sh -n 通过，md5 f486344284756b4636e7f159019f1a21，纯 LF，CR 行 = 0
+```
+
+### 四、还没做的一步（需要插拔一次）
+
+> **把 AP 卡（hub 第 1 口那张，MAC 90:de:80:4e:33:f8）拔下来，插到板子自己的 USB2.0 口**
+> （黑色那个，不是蓝色 USB3），插好回一句，我再跑 `dual-card.sh up`。
+
+理由：板载 USB2 口是 **HighSpeed + 独立控制器 `xhci-hcd.8.auto`**。这样
+- AP 卡不再走 SS（历史数据：HS 路径稳定，SS 路径静默丢链）
+- AP 与 STA 分属两个控制器：任一张卡把控制器搞死，**另一张的热点/上网不受影响**，
+  watch 只复位出事那一个控制器（脚本已支持）
+
+预期：AP 变成 480Mbps 链路（对 70Mbps 校园网出口和局域网投屏都够），热点不再随 STA 抖动消失。
+若挪到 USB2 口后 AP 卡仍反复掉（`probe failed -110` / `ASIC revision ffffffff`），才能判定是卡本身损坏，
+届时选择：换卡、或退回「单卡 AP+STA」。
+---
+
+## 2026-12-09 15:05-15:15：硬件现实修正 + 两个真实修复（控制器漏绑自愈、NO_LPM）
+
+### 0. 先纠正上一节写错的地方
+
+上一节写「把 AP 卡插到板载 USB2.0 口」——**这台机器没有第二个 USB 口可用**。
+实际硬件：NanoPi R3S 只有 1 个 USB-A，插的是微雪 4 口 USB3.0 hub（VL817，`2109:0817`），
+两张 MT7612U 都挂在它下面。所以「两卡分属不同 xhci 控制器」这条路在本机**做不到**。
+
+### 1. 实测否掉「关掉 SS 半边，让卡自己落到 HS 半边」
+
+```
+基线: 3-1.1/3-1.3 speed=5000, 2-1.x 空
+echo 0 > /sys/bus/usb/devices/3-1/authorized     # 只关 SS 半边 hub
+t+3/6/9/12s:  3-1.x = 空   2-1.x = 仍然空
+```
+
+**结论**：SS 设备丢掉 SS 链路后**不会**自动用它自己的 HS 半边重新枚举（与 2026-11-29 的结论一致）。
+想强制 HighSpeed 只能物理层解决：USB2-only（4 芯）A-A 线，或串一个 USB2 hub。
+
+### 2. 真实 bug：xhci_recover 被打断会留下「控制器漏绑」，之后永远救不回来
+
+15:07 实际发生过一次：手动 `recover` 与看护的 `recover` 撞车，其中一次执行到
+`unbind` 之后被杀（ssh 通道关闭发 SIGHUP），`xhci-hcd.9.auto` 停在 unbind 状态。
+之后：
+- `ls /sys/bus/platform/drivers/xhci-hcd/` 里只有 `8.auto`；
+- 所有 `recover` 都以「控制器不在绑定列表」为由跳过（新加的 scoped 保护反而挡住自愈）；
+- 两张卡彻底消失、phy 为空，看起来像硬件挂了。
+
+**修法**：新增 `ensure_ctrl_bound()`
+```sh
+# /sys/bus/platform/devices/ 里有、但不在 drivers/xhci-hcd/ 下 = 漏绑
+for _d in $(ls /sys/bus/platform/devices/ | grep -E '^xhci-hcd\.[0-9]+\.auto$'); do
+    [ -d "/sys/bus/platform/drivers/xhci-hcd/$_d" ] || echo "$_d" > .../bind
+done
+```
+调用点三处：`up` 里（xhci_recover 之前）、`watch_loop` 每轮开头、`xhci_recover` 结尾；
+另加手动子命令 `dual-card.sh bind`。
+
+**实测**：人为 `echo xhci-hcd.9.auto > .../unbind` → `dual-card.sh bind`
+→ 日志 `xhci: xhci-hcd.9.auto 处于泄漏的 unbind 状态 -> 重新 bind` → 两卡回来、phy=2。
+
+### 3. NO_LPM：先纠正一个普遍传错的字母，再落地
+
+查本机内核源码 `drivers/usb/core/quirks.c`（6.12.112）里的字母表：
+
+```
+a STRING_FETCH_255   b RESET_RESUME      c NO_SET_INTF     d CONFIG_INTF_STRINGS
+e RESET              f HONOR_BNUMINTERFACES  g DELAY_INIT  h LINEAR_UFRAME_INTR_BINTERVAL
+i DEVICE_QUALIFIER   j IGNORE_REMOTE_WAKEUP  **k NO_LPM**  l LINEAR_FRAME_INTR_BINTERVAL
+m DISCONNECT_SUSPEND n DELAY_CTRL_MSG    o HUB_SLOW_RESET  p SHORT_SET_ADDRESS_REQ_TIMEOUT
+```
+
+**网上流传的「b = NO_LPM」在 6.12 是错的**（b 是 RESET_RESUME）。原机上的
+`0e8d:7612:jf` 只有「忽略远程唤醒 + 强制 bNumInterfaces」，**LPM 从来没关过**。
+
+已改为 `0e8d:7612:jfk 05e3:0626:j 2109:0817:jo`（两张卡 NO_LPM；hub 加 HUB_SLOW_RESET），
+并写进脚本 `up` 里、放在 `xhci_recover` **之前**（quirk 在枚举时生效，晚写等于这轮白费）。
+
+### 4. 当前状态与观察
+
+```
+15:11:32 up=5617 hc=4 tx=622 rs=52 ap=up wwan=up sp1=5000 sp3=5000
+脚本 md5 c40f49e93bc957b785287ef659c0fdcd（682 行）
+监控：/root/usb-stab.sh → /root/usb-stab.log，每 30 秒一行
+      （up / hc / tx / rs / ap / wwan / cli / apid / speed×2）
+```
+
+判读规则：跑 30-60 分钟后看 `hc`（HC died 累计）与 `apid`（hostapd PID）是否变化。
+`hc` 增量 0 且 apid 不变 = NO_LPM 有效；`hc` 仍在涨 = LPM 不是主因，只能上 USB2 线/hub。
+
+### 5. 下一步（按性价比）
+
+1. **USB2-only（4 芯）A-A 线**一根：把 AP 卡接到 hub 任意口 → 卡以 HS 枚举成 `2-1.1`，
+   脚本 `-1.1` 模式直接认，不用改配置。这是本机拿到 HighSpeed 最便宜的方式。
+2. 或 **USB2 hub**（4 口，二十来块）插在 4U hub 下，两张卡都插它 → 两张都 HS。
+3. 单口机器上「控制器隔离」无法实现，所以不要再往这个方向花时间。
+---
+
+## 2026-12-09 15:25-15:40：软件层面还能做什么（GitHub 调研结论）
+
+### 1. 上游权威结论（openwrt/mt76#405，94 条评论，已合并修复）
+
+- 维护者 **neheb**：「the reason disabling SG fixes this is because SG also enables TX A-MSDU.
+  **Disabling TX A-MSDU without disabling SG also fixes this**」→ 提交了
+  `MT76X2U_SS_MAX_AMSDU_LEN (3072-22-11)` 的补丁（就是我们已编进 `mt76x2u.ko` 的 924）。
+- 另一位维护者 LorenzoBianconi 认为是 **控制器/固件层**问题，不是驱动：
+  RPi 那边给了 xhci 补丁（我们平台用不上）。
+- 社区实测结论分裂：`disable_usb_sg=1` 对一部分人有效、对另一部分无效；
+  多人的最终结论是「**只有换到 USB2 口才行**」；还有人换卡（mt7921u）解决。
+- openwrt/mt76#687 同样结论：`alanswanson` —— disable_usb_sg 只是偶发有效，
+  「The only solution is to plug it into a USB2 port」。
+- kernel bugzilla **202541**（`https://bugzilla.kernel.org/show_bug.cgi?id=202541`）
+  是这条的原始 bug（本机直连该站 TLS 不通，只能从 issue 引用里拿到结论）。
+
+**对本机的意义**：网上没有「不用 USB2 就能稳定」的成熟方案。
+我们已经处在别人尝试过的上限上（SG 关闭 + A-MSDU 3029/3039 限制），
+剩下能做的只有「把可能的触发面继续压小」并用数据验证。
+
+### 2. 本机核查出的两个前提事实（会影响判断）
+
+① **`disable_usb_sg=1` 其实从 11-29 就生效了**：`/etc/modules.d/99-mt76-sg.conf`
+   写着 `mt76-usb disable_usb_sg=1`（文件日期 Nov 29），当前
+   `/sys/module/mt76_usb/parameters/disable_usb_sg` = **Y**。
+   所以今天那些 `tx urb failed: -71` 是**在 SG 关闭状态下**发生的 →
+   「关 SG 就没事」这条在本机不成立，A-MSDU 也不是今天故障的全部原因。
+
+② **`hostapd -f /root/hostapd.log` 根本没写文件**：实测该文件 mtime 停在 13:39、
+   内容只有两行旧记录；而 logread 里却有完整的 `authenticated / associated /
+   key handshake completed`。**hostapd 的日志走 syslog（tmpfs），不走 -f 文件**。
+   → 之前 STATE 里「hostapd.log 是 0 字节说明没有 deauth」的说法要改：
+   那个文件永远是空的，看 deauth 必须 `logread | grep hostapd`（但 logread 在
+   tmpfs，重启即丢）。
+
+③ **不能用 `tx_packets` 判 beacon**：实测空闲 AP 60 秒 `tx_packets` 只涨 0~3，
+   而客户端仍能连上（15:08、15:12 各有一次 complete handshake）。
+   beacon 走 `mt76x02_write_beacon` 直接进硬件队列，不计入 netdev 统计。
+   （曾写过一个「tx 不涨就重启 hostapd」的看护分支，属于误判，已删除。）
+
+### 3. 本轮新增的软件开关（都可逆、都不需要 USB2）
+
+| 开关 | 位置 | 作用 | 状态 |
+|---|---|---|---|
+| `usbcore.quirks=0e8d:7612:jfk` | `dual-card.sh up` 持久化 | **k = NO_LPM**（6.12 字母表；b 是 RESET_RESUME） | 已生效 |
+| `...:2109:0817:jo` | 同上 | hub 加 HUB_SLOW_RESET | 已生效 |
+| `usb3-port1/usb3_lpm_permit=0` | `/sys/bus/usb/devices/usb3/3-0:1.0/` | 根端口 U1/U2 全关（来源 rpi#5060 的做法） | 已生效（reboot 后需重设） |
+| hub/两卡 `power/control=on` | sysfs | 禁止自动挂起 | 已生效（reboot 后需重设） |
+| AP 改 **HT20** | `ht_capab=[SHORT-GI-20]` | 不触发 hostapd 的 HT_SCAN（mt76x2u 5G scan 不可靠，扫不回来就永远不开 AP） | 已生效，ch149 20MHz |
+
+### 4. 还能试的（按成本排序，都不需要动硬件）
+
+1. **彻底关掉 A-MSDU**：把 `mt76x2u_sta_add` 里的 `max_tid_amsdu_len` 从 3039 改成 **1**
+   （mac80211 的 `min()` 会让每个 TID 的 A-MSDU 上限变成 1 字节 → 实际不聚合）。
+   需要重新编译模块（约 30-40 分钟，构建树现成）。这比 3039 更彻底，但会牺牲一点吞吐。
+2. **AP 再降到 20MHz no-HT**（去掉 `ieee80211n=1`）：彻底没有 A-MSDU/A-MPDU。
+   一行配置，代价是速率降到 ~25Mbps（校园网出口 70Mbps，会成瓶颈）。
+3. **收小 TX 队列深度**（`mt76x02` 的 `ndesc` / `MT_TX_RING_SIZE`）：减少同时在飞的 URB，
+   降低把 bulk OUT 打挂的概率；需要改驱动重编。
+
+### 5. 当前状态
+
+```
+脚本 md5 ec6e41a899dec03c6525929b07e7b9c4（705 行）
+AP: ch149 20MHz HT20, hostapd pid 11160 → 11160（未再重建）
+STA: wwan0 up 172.16.190.124
+watch: 11444
+hc=4 tx=622（15:11 之后无新增）
+```
+---
+
+## 2026-12-09 15:40-15:45：按要求恢复 HT40，并把 USB 稳定性设置做成自动重放
+
+### 1. AP 恢复 40MHz（用户明确要求不要动 40MHz）
+
+`ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]` 已还原，实测：
+
+```
+ch149 (5745 MHz), width: 40 MHz, center1: 5755 MHz
+手机 station: signal -49 dBm, tx 300 Mbps / rx 162 Mbps, 40MHz short GI
+```
+
+上一轮改 HT20 的理由（hostapd 的 HT_SCAN 依赖不可靠的 5G scan）保留在注释里，
+但**处理办法改成「重启 hostapd」，不是降带宽**——scan 卡住属于启动失败，重来一次即可。
+
+### 2. USB 稳定性设置不再靠手工，已做成函数 `apply_usb_stability()`
+
+```sh
+apply_usb_stability() {
+    # ① 根端口 U1/U2 全关（rpi#5060 的做法）
+    for _p in /sys/bus/usb/devices/usb3/*/usb3-port* ...; do echo 0 > "$_p/usb3_lpm_permit"; done
+    # ② hub 与两卡禁止自动挂起
+    for _d in ...; do echo on > "$_d/power/control"; done
+}
+```
+
+调用点：**`xhci_recover` 结尾**（每次重新枚举后，设备实例是新的，power/LPM 会复位，
+必须重做）+ 手动子命令 `dual-card.sh usb`。
+另：设备级 NO_LPM（`usbcore.quirks` 的 `k`）已在 `up` 里持久化。
+
+实测 `dual-card.sh usb` 输出：
+```
+lpm=0 3-1=on 3-1.1=on 3-1.3=on
+```
+
+### 3. 3 分钟带载采样（手机在线，conntrack 1265 → 496 条）
+
+```
+15:42:14 hc=4 tx=622 rs=52 cli=1 apid=13297 wwan=up conn=1265
+15:42:45 hc=4 tx=622 rs=52 cli=1 apid=13297 wwan=up conn=947
+15:43:15 hc=4 tx=622 rs=52 cli=1 apid=13297 wwan=up conn=770
+15:43:45 hc=4 tx=622 rs=52 cli=1 apid=13297 wwan=up conn=655
+15:44:16 hc=4 tx=622 rs=52 cli=1 apid=13297 wwan=up conn=522
+15:44:46 hc=4 tx=622 rs=52 cli=1 apid=13297 wwan=up conn=496
+```
+
+**hc / tx / apid 全部零变化**，客户端一直在。样本太短（3 分钟）还不能下结论，
+需要 ≥30 分钟；继续用 `/root/usb-stab.log`（30 秒一行）判读。
+
+### 4. 脚本
+
+```
+md5 b94044e89afd892b69e6838872a959dd（728 行，含 apply_usb_stability + usb 子命令）
+备份 /root/dual-card.sh.bak-usbstab-*
+```
+---
+
+## 2026-12-11 全断网事故：AP 卡让 xHCI 控制器猝死 → 用「禁用 USB3 端口」强制 HighSpeed 解决
+
+### 现象（用户原话）
+
+> 今天早上起来发现自己网用不了了，开始是无互联网连接，之后 AP 也不发了，这边网看不到了。
+
+### 现场：重启循环 + USB 完全枚举不上
+
+```
+boot-history：12-10 18:05 起的 5 分钟内重启 6 次（间隔 20~144 秒）
+link-events ：12-11 12:46:24 REBOOT（上次运行了 286 分钟）
+当前       ：phy 空 / wwan0 MISSING / wlan_ap MISSING / USB 设备表只剩 root hub
+```
+
+### 根因：AP 卡（3-1.1）的 SuperSpeed 接口让 xhci-hcd.9.auto 在枚举后 5 秒猝死
+
+每次控制器复位后的固定剧本（实测 7 次，一模一样）：
+
+```
+168.0s  xhci-hcd.9.auto: 重新注册 bus 3
+168.3s  2-1 hub 枚举（4 端口）
+168.6s  3-1 hub 枚举（4 端口）
+169.2s  usb 3-1.1: new SuperSpeed USB device number 3     ← AP 卡
+169.4s  mt76x2u 3-1.1:1.0: ASIC revision: 76120044         ← 卡本身识别正常
+174.8s  xhci-hcd.9.auto: xHCI host not responding to stop endpoint command
+174.8s  xhci-hcd.9.auto: HC died; cleaning up              ← 5 秒后控制器死亡
+174.8s  usb 2-1: USB disconnect / usb 3-1: USB disconnect  ← hub 和两张卡一起掉
+```
+
+**注意：`tx urb failed` = 0**。这次和 12-09 那次不同 —— 12-09 是 622 次 tx urb failed 后 HC died；
+这次是**枚举阶段直接把控制器弄死**，比之前更早期、更彻底。
+
+watch_loop 每次 recover 都会重演，形成「复位 → 枚举 → 5 秒崩 → 复位」的死循环，
+这就是用户看到的「先是没网，然后 AP 也没了」。
+
+### 解法：禁用 USB3 root hub 的 port1，把整个 hub 压到 USB2 半边
+
+**关键洞察：pitfall 不在驱动、不在卡、在端口层。**
+
+```sh
+echo 1 > /sys/bus/usb/devices/3-0:1.0/usb3-port1/disable
+```
+
+效果（实测）：
+
+| 指标 | 禁用前 | 禁用后 |
+|---|---|---|
+| HC died | 5 分钟内 7 次 | **0**（22 分钟观察 + 一次完整重启后仍为 0） |
+| USB 速度 | SuperSpeed 5000（但 5 秒崩溃） | **HighSpeed 480（稳定）** |
+| 两张卡 | 枚举不上 | `2-1.1` / `2-1.3` 都正常，`phy` 稳定 |
+| 客户端 | 0 | **2 个，协商 526~585 Mbps（VHT80 NSS2）** |
+| 吞吐 | — | wwan0 rx 321MB → wlan_ap tx 318MB（正常转发） |
+| 开机到可用 | 起不来 | **51 秒**（13:14:13 内核 → 13:15:04 watch start） |
+
+**为什么这个方案成立**：一个 USB3 hub 在 Linux 里枚举成两个逻辑设备
+（USB2.1 半边 `2-1` + USB3.1 半边 `3-1`），两者共享同一组物理端口。
+禁掉 USB3 root hub 的 port1 等于告诉内核「别在这条 SS 链路上枚举」，
+设备自动落到 USB2 半边 —— 这正是 11-29 老结论里「唯一低成本的稳定路径是物理强制
+HighSpeed」的**软件实现**，不需要换线、不需要拔卡。
+
+### 固化：写进 `xhci_recover` 的 bind 之后
+
+```sh
+    for x in $XHCI; do
+        echo "$x" > /sys/bus/platform/drivers/xhci-hcd/bind 2>/dev/null
+    done
+
+    # ---- 强制 USB2 / HighSpeed（2026-12-11）----
+    # bind 之后必须极快执行（AP 卡枚举到崩只有 ~0.55 秒窗口）
+    _pi=0; _pdis=""
+    while [ "$_pi" -lt 20000 ]; do
+        for _d in /sys/bus/usb/devices/*/usb3-port1/disable; do
+            [ -e "$_d" ] || continue
+            if [ "$(cat "$_d" 2>/dev/null)" = "0" ]; then
+                echo 1 > "$_d" 2>/dev/null && _pdis="$_d"
+            fi
+            break
+        done
+        [ -n "$_pdis" ] && break
+        _pi=$((_pi + 1))
+    done
+    if [ -n "$_pdis" ]; then
+        log "usb: disabled usb3-port1 -> force USB2/HighSpeed ($_pdis)"
+    else
+        log "usb: WARN could not disable usb3-port1 (AP card may kill xhci again)"
+    fi
+```
+
+**为什么必须在 `xhci_recover` 里而不是开机脚本里**：每次 `unbind/bind` 都会销毁
+USB 设备对象树，`disable` 状态被重置为 0。所以任何一次 recover 之后都必须重新禁一次。
+
+**抢速度窗口有多窄**：hub 枚举（188.6s）→ AP 卡枚举（189.2s）只有 **0.55 秒**。
+用 shell glob 轮询（无 sleep）能在 1 秒内抓到；用 `sleep 1` 就来不及。
+
+### 顺带发现：强制 USB2 之后 VHT80 变得可用
+
+之前（12-06 的结论）VHT80 会让硬件不发 beacon，所以一直跑 HT40。
+现在走 USB2 之后，AP 跑 **ch149 / 80 MHz**，两个客户端协商
+`585 Mbps` 和 `526.6 Mbps`（VHT-MCS 7/6 80MHz NSS2），`tx_packets` 正常增长，
+客户端能连、能上网（wwan0 rx → wlan_ap tx 字节数对得上）。
+
+**推测**：12-06 那次 VHT80 不发 beacon 很可能也是 SuperSpeed 路径的问题
+（VHT80 的高吞吐触发了 SS bulk OUT 的某个边界），不是 VHT80 本身。
+**这条待后续单独验证，先不写死在文档结论里。**
+
+### 带宽评估
+
+两张卡共享 USB2 HighSpeed 480Mbps（实际可用约 320Mbps / 40MB/s）：
+
+- 校园网出口 ~70 Mbps → **有 4 倍余量**
+- 两个客户端同时跑 VHT80，各自协商 500Mbps+，但实际受 USB 限制约 35MB/s
+- 实测 22 分钟内转发 318MB，无重传风暴、无 `tx urb failed`
+
+### 仍未解决
+
+1. **开机到可用 51 秒**，其中 `xhci_recover` 占 ~15 秒（`sleep 8` 等 USB 释放 + phy 轮询 6 秒）
+2. **`usb3-port1/disable` 是内核内存态**，每次 unplug/replug hub 都会重置 —— 目前靠
+   `xhci_recover` 每次重新禁用来覆盖，但如果 hub 自己掉线重枚举（不是控制器 unbind），
+   可能会有一段时间失控。可以考虑加一个 udev/hotplug 钩子兜底。
+3. **AP 卡（3-1.1）的 SS 接口已确认损坏**，本次是绕过而不是修复。换一张新卡
+   或换一个对电流阶跃更耐受的 hub 才能彻底恢复 SuperSpeed（但 ≤480Mbps 对当前出口够用，
+   没有实际收益）。
