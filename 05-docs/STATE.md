@@ -1610,3 +1610,97 @@ USB 设备对象树，`disable` 状态被重置为 0。所以任何一次 recove
 3. **AP 卡（3-1.1）的 SS 接口已确认损坏**，本次是绕过而不是修复。换一张新卡
    或换一个对电流阶跃更耐受的 hub 才能彻底恢复 SuperSpeed（但 ≤480Mbps 对当前出口够用，
    没有实际收益）。
+
+---
+
+## 2026-12-11 第二轮：真正提速（BBR 部署 + 带宽瓶颈定性）
+
+### 用户要求
+
+> 绕了与特性 你修吧 顺便提升下网速 vht80 只有 71mbqs 太抽象了
+
+### 发现 1：BBR 从来没跑起来过（配置写了但模块不存在）
+
+```
+/etc/sysctl.conf:  net.ipv4.tcp_congestion_control=bbr     ← 写了
+实际运行:           cubic                                  ← 从没生效
+tcp_available:     reno cubic                             ← 没有 bbr
+/lib/modules:      277 个 .ko，没有 tcp_bbr.ko             ← 内核根本没编
+sysctl -p:         write error: No such file or directory  ← 写不进去（不中断，静默）
+```
+
+**判据链**：`available` 里没有目标算法 → 模块没加载；`find /lib/modules -name "*bbr*"` 空 → 内核没编；
+`sysctl -p` 报 `write error: No such file or directory`（是 ENOENT 不是 EINVAL）→ 内核不认识这个值。
+
+### 解法：从构建树直接取现成的 .ko（不重编）
+
+```sh
+# 同版本构建树里已经编好了
+build_dir/target-aarch64_generic_musl/linux-rockchip_armv8/
+  linux-6.12.112/net/ipv4/tcp_bbr.ko          # 100648 B, md5 ffc0e807bc1f8ad1b84b300195a20874
+```
+
+三条判据全满足：内核版本 `6.12.112` 一致、`CONFIG_TCP_CONG_BBR=m`（是模块）、`insmod` 返回 0。
+
+固化：
+```
+/etc/kmod/tcp_bbr.ko                        # overlay 持久分区
+/etc/init.d/load-bbr                        # START=10，insmod + 写 default_qdisc/cc
+/etc/rc.d/S10load-bbr -> ../init.d/load-bbr
+```
+
+**注意 busybox 没有 `tc`**（`ash: tc: not found`）：
+- `net.core.default_qdisc=fq` 只影响新建 qdisc，现有接口不会变
+- 想换现有接口的 qdisc 必须 `tc qdisc replace`，没有 tc 做不到
+- **BBR 没有 fq 也能工作**（失去 pacing，实测数据正常），不必强求
+
+### 发现 2：瓶颈是校园网 per-flow 限速，不是 VHT80 也不是 USB
+
+分层实测（板子自身，40MB 单流）：
+
+| 场景 | 结果 |
+|---|---|
+| 单流 20MB（cubic） | 32 / 55 / 67 Mbps |
+| 单流 40MB（cubic） | 67 / 55 / 55 Mbps |
+| 单流 40MB（bbr） | 50 / 68 / 55 Mbps |
+| 4 并发 80MB（cubic） | 91 Mbps |
+| 4 并发 80MB（bbr） | **111 Mbps** |
+
+**单一流封顶 55-71Mbps，多流可叠加到 111Mbps → 典型 per-flow 限速，任何拥塞控制都突破不了。**
+
+同时刻客户端协商 `780 Mbps VHT-MCS 9 80MHz NSS2` —— 与实际 111Mbps 差 7 倍。
+**三个带宽数必须分开看**：无线协商 780 / USB2 实际 320 / 出口 111，取最小值决定体验。
+
+### 发现 3：AP 带宽档位对吞吐无影响（USB2 不争抢时）
+
+| 档位 | 客户端协商 | STA rx |
+|---|---|---|
+| L0 80MHz | 702 Mbps | 200 Mbps |
+| L1 40MHz | 300 Mbps | 300 Mbps |
+| L2 20MHz | 144 Mbps | 270 Mbps |
+
+**结论：AP 80MHz 协商 866Mbps 虽然超出 USB2 320Mbps，但出口只有 111Mbps，2.9 倍余量，不构成瓶颈。**
+保留 80MHz（用户要的 VHT80 体验），不降级。
+
+### 一个自己造的故障（已修）
+
+为测代理速度用 `export http_proxy=http://127.0.0.1:1082` 打 sing-box。
+**1082 是 tproxy 目标端口不是 socks inbound** → 出站又被导回自己 → 无限嵌套 → fd 打满 4095 →
+`socket: too many open files`，代理短暂瘫痪。
+
+修法：`killall -9 sing-box` → 确认 5353 端口空 → `sh /etc/dual-card.sh sbin` 重启。
+恢复验证：`grep -c "69.8.140.87" /proc/net/nf_conntrack` = 15 条（含 ESTABLISHED + 532KB 传输）。
+
+**纪律：不知道端口协议时，先 `netstat -ltnp` 看谁在听 + 查 config 的 inbound tag，不要拿 http_proxy 乱试。**
+
+### 最终状态
+
+```
+wwan0/wlan_ap/br-lan 全 up       IP 172.16.190.124/17
+AP ch149 80MHz                   客户端 2（780 / 360 Mbps）
+cc=bbr  available=reno cubic bbr  tcp_bbr 模块已加载
+load-bbr 开机自启 S10/K90         HC died=0
+USB 2-1.1/2-1.3 = 480/480        port_disable=1
+到 VPS 连接 15 条                 代理正常
+单流 55-71 Mbps                  4并发 111 Mbps
+```
