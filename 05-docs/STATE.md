@@ -1704,3 +1704,135 @@ USB 2-1.1/2-1.3 = 480/480        port_disable=1
 到 VPS 连接 15 条                 代理正常
 单流 55-71 Mbps                  4并发 111 Mbps
 ```
+
+---
+
+## 2026-12-12「又无互联网连接」：不是板子坏了，是 NCSI 探测被 DNS 劫持搞坏
+
+### 现象与第一手事实
+
+用户报「咋又那个无互联网连接了」。上板一查 **板子完全正常**：
+
+```
+wwan0  up  172.16.190.124/17
+STA    连 SXIT_Teacher -45dBm, 300/400Mbps
+网关 / 223.5.5.5 / 8.8.8.8  ping 全部 0% 丢包
+校园网认证 probe-ok
+sing-box 在跑，19 条到 VPS 的连接
+```
+
+**板子 uptime 133 秒 —— 用户已经手动重启过一次，没用**（因为问题不在这）。
+
+### 关键：板子 9.8 小时零崩溃，强制 USB2 方案是有效的
+
+boot-history + link-events 还原的时间线：
+
+```
+12-11 13:36  启动
+12-12 05:33  启动（跑到 15:23，uptime 35406s = 9.8 小时）
+             本次启动：HC died=0 / txurb=0 / mcu=0 / port_disable=1
+             期间 AP_CLIENT 正常进出（11:48 / 12:38 / 14:46 / 14:57）
+12-12 15:23  用户手动重启（86s 前）
+```
+
+**9.8 小时零 `HC died`、零 `tx urb failed` —— 12-11 那个「禁用 usb3-port1 强制 USB2」的方案站住了。**
+
+### 真凶：`www.msftconnecttest.com` 被 DNS 劫持到板子自己，返回 404
+
+从电脑侧测：
+
+```
+DNS 解析     baidu/qq/github 全部正常
+http://www.baidu.com                            -> 200 (69ms)
+http://www.msftncsi.com/ncsi.txt                -> 200  「Microsoft NCSI」
+http://www.msftconnecttest.com/connecttest.txt  -> 404  ← Windows 10/11 判「有无互联网」看这个
+```
+
+**Windows 的 NCSI 规则**：`connecttest.txt` 必须返回 200 + 以 `Microsoft Connect Test` 开头，否则判定「无 Internet」（任务栏带感叹号）。
+
+查根因：
+
+```
+nslookup www.msftconnecttest.com 127.0.0.1  ->  192.168.1.1
+```
+
+`dhcp.@dnsmasq[0].address` 里有 18 条 captive portal 探测域名被劫持到板子 IP（校园网 Portal 绕过时代的遗留）：
+
+```
+/www.msftconnecttest.com/192.168.1.1    ← Windows 罪魁
+/dns.msftncsi.com/192.168.1.1
+/connect.rom.miui.com/192.168.1.1       ← 小米
+/clients3.google.com/192.168.1.1        ← Android
+/connectivitycheck.gstatic.com/192.168.1.1
+/captive.apple.com/192.168.1.1          ← iOS
+/conn1.oppomobile.com/192.168.1.1 ...   ← OPPO / 华为 / vivo
+```
+
+**这些域名现在全部直连超时**（实测 6 个全 `超时/不通`）—— 校园网把探测域名也墙了（Portal 机制的一部分）。所以不能简单删劫持，必须**让板子对每个探测路径返回各平台期望的响应**。
+
+### 修复：三种响应，覆盖全部平台
+
+| 请求 | 期望 | 实现 |
+|---|---|---|
+| `www.msftconnecttest.com/connecttest.txt` | 200 + `Microsoft Connect Test` | 静态文件 `/www/connecttest.txt` |
+| `dns.msftncsi.com` (DNS only) | 解析到 `131.107.255.255` | **删掉劫持**，让它走真实解析（微软 IP，Windows 认这个） |
+| 各家 `/generate_204` | **204 No Content** | uhttpd `error_page` + CGI |
+| `captive.apple.com/hotspot-detect.html` | 200 + 含 `Success` 的 HTML | 静态文件 `/www/hotspot-detect.html` |
+
+**关键点：静态文件只能返回 200，做不到 204。** Android 的 `generate_204` 严格要求 204，返回 200 会被判成 captive portal。
+
+解法是用 uhttpd 的 `-E`（404 错误页处理器）：
+
+```sh
+# /www/cgi-bin/probe204  —— 所有 404 都变成 204
+#!/bin/sh
+printf "Status: 204 No Content\r\n\r\n"
+
+# uhttpd 的 init 脚本里有：
+#   append_arg "$cfg" error_page "-E"
+uci set uhttpd.main.error_page="/cgi-bin/probe204"
+uci commit uhttpd
+/etc/init.d/uhttpd restart
+```
+
+注意 `/www/hotspot-detect.html` 是真实文件、不会 404，所以不经过 `-E`，两者可以共存。
+
+### 验收（Windows 视角，DNS 劫持生效时都打到板子）
+
+```
+www.msftconnecttest.com/connecttest.txt          HTTP=200 size=22   「Microsoft Connect Test」
+connect.rom.miui.com/generate_204                HTTP=204 size=0
+clients3.google.com/generate_204                 HTTP=204 size=0
+connectivitycheck.gstatic.com/generate_204       HTTP=204 size=0
+conn1.oppomobile.com/generate_204                HTTP=204 size=0
+wifi.vivo.com.cn/generate_204                    HTTP=204 size=0
+connectivitycheck.platform.hicloud.com/generate_204  HTTP=204 size=0
+captive.apple.com/hotspot-detect.html            HTTP=200「Success」
+
+Windows: IPv4Connectivity = Internet
+实际上网: baidu 200 / google 200（走代理 2.3s）
+```
+
+### 持久化
+
+| 文件 | 位置 | 重启后 |
+|---|---|---|
+| `/www/connecttest.txt` | overlay | 保留 |
+| `/www/hotspot-detect.html` | overlay | 保留 |
+| `/www/cgi-bin/probe204` | overlay | 保留 |
+| `uhttpd.main.error_page` | /etc/config/uhttpd（commit 过） | 保留 |
+
+### 一个副作用要知道
+
+这套「本地伪造探测响应」会让客户端**始终显示"已连接互联网"**，即使上游真的断了。判断真实连通性要看：
+
+```sh
+ping -c 2 172.16.255.254          # 校园网网关
+grep -c "69.8.140.87" /proc/net/nf_conntrack   # 到 VPS 的连接数
+logread -e load-bbr               # 或看 /root/dual-card.log
+```
+
+### 踩的两个小坑
+
+1. **busybox 的 `wget` 没有 `-S` 选项**（那是 curl 的）。用 `-S` 会报 `unrecognized option`，我一度以为命令没执行。看响应码要用 Windows 的 curl，或者 `wget -O /tmp/x` 后看文件。
+2. **`nc` 做 HTTP 探测全部无响应**（记忆里 12-06 已记过是假阴性），这次又踩了一次 —— `printf "GET / HTTP/1.0..." | nc 127.0.0.1 80` 恒返回空。**判断 HTTP 状态码只能用真实 HTTP 客户端。**
